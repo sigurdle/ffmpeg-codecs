@@ -1,15 +1,26 @@
 /*
-    MPEG-4 Part 2 ASP I-VOP (intra) decoder — transcription of FFmpeg release/8.1
+    MPEG-4 Part 2 (and baseline H.263) video decoder -- transcription of FFmpeg release/8.1
     libavcodec/mpeg4videodec.c + mpegvideo*.c (LGPL). See mpeg4_decode.cpp header.
 
-    Scope (M1–M3): rectangular, progressive, non-scalable DivX/XviD/mp4v —
+    Scope (M1-M5): rectangular, non-scalable DivX/XviD/mp4v --
     start-code dispatch + VOL/VOP header parse with the gate list; the intra
     MB -> block -> DC/AC-prediction -> DCT3D-RL -> H.263 dequant -> idct_put
     pipeline (M1); P-VOP inter with median MV prediction + half-pel MC, 1MV/4MV,
     skip, and the f_code-dependent resync/video-packet machinery (M2); quarter-pel
-    (qpel) luma MC via mp4_qpel.h with qpel-derived half-pel chroma (M3). Everything
-    else (B-VOP, interlaced, sprite/GMC, data-partition, mpeg-quant, studio,
-    H.263 short-header) is gated to a clean UNSUPPORTED return. Oracle: ffmpeg CLI
+    (qpel) luma MC via mp4_qpel.h with qpel-derived half-pel chroma (M3); B-VOP
+    (M4); baseline H.263 short header (M5); MPEG quantization with default and
+    custom matrices, data partitioning and RVLC (#2485 step 1); interlace --
+    field DCT, field motion vectors in P and B VOPs (incl. field direct mode),
+    alternate vertical scan, top_field_first -- and the AC-prediction rescale
+    across a quantizer change (#2485 step 2); global motion compensation --
+    S(GMC)-VOPs with 0-3 sprite warping points, mcsel per macroblock -- and the
+    encoder-bug workarounds FF_BUG_XVID_ILACE, FF_BUG_HPEL_CHROMA and the
+    DivX 5.00 build 413 sprite quirk, detected from the user-data strings and
+    the container codec tag as ffmpeg does (#2485 step 3). Everything else
+    (arbitrary shape, static sprites, sprite brightness change, NEWPRED,
+    reduced resolution, scalability, non-8-bit, studio, H.263 annexes) is
+    gated to a clean UNSUPPORTED return -- ffmpeg has no static-sprite decoder
+    either (it logs "Static Sprites not supported"). Oracle: ffmpeg CLI
     max=0 (scalar C reference, `-cpuflags 0`).
 */
 
@@ -48,6 +59,14 @@ enum {
     SC_VISOBJ   = 0xB5, SC_VOP = 0xB6,
 };
 enum { SHAPE_RECT = 0, SHAPE_BIN = 1, SHAPE_BIN_ONLY = 2, SHAPE_GRAY = 3 };
+enum { SPRITE_NONE = 0, SPRITE_STATIC = 1, SPRITE_GMC = 2 };   // vol_sprite_usage
+enum { PICT_I = 1, PICT_P = 2, PICT_B = 3, PICT_S = 4 };       // AV_PICTURE_TYPE_*
+
+// The encoder-bug workarounds this decoder models (ffmpeg FF_BUG_*, same values).
+enum { MP4_BUG_XVID_ILACE = 4, MP4_BUG_HPEL_CHROMA = 2048 };
+
+// Little-endian FourCC as ffmpeg's AV_RL32("XVID").
+#define MP4_TAG(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 
 static const uint8_t mp4_quant_tab[4] = { 0xFF, 0xFE, 1, 2 }; // -1,-2,1,2 as int8
 
@@ -62,31 +81,57 @@ struct Mp4Decoder {
     int mb_width, mb_height;
     int mb_stride, b8_stride;
     int vo_ver_id;
+    int vo_type;                  // VOL video_object_type_indication
+    int vol_control_parameters;   // VOL vol_control_parameters flag
+    int vol_sprite_usage;         // VOL sprite_enable: SPRITE_NONE or SPRITE_GMC (STATIC is gated)
+    int num_sprite_warping_points;// VOL no_of_sprite_warping_points (0..3)
+    int sprite_warping_accuracy;  // VOL sprite_warping_accuracy (0..3)
     int quant_precision;
     int time_increment_bits;
     int shape;
     int progressive_sequence;
-    int mpeg_quant;               // 0 = H.263 quant (gated to 0 for M1)
+    int mpeg_quant;               // VOL quant_type: 1 = MPEG quantization (matrices below)
+    uint16_t intra_matrix[64];    // MPEG-quant matrices, raster order (idct perm none)
+    uint16_t inter_matrix[64];
+    int data_partitioning;        // VOL data_partitioned
+    int rvlc;                     // VOL reversible_vlc (only with data_partitioning)
     int quarter_sample;           // VOL quarter_sample: 1 = qpel luma MC (M3)
     int low_delay;
     int time_increment_resolution;// VOL vop_time_increment_resolution (== ffmpeg framerate.num)
 
+    // Encoder identification (ffmpeg decode_user_data / ff_mpeg4_workaround_bugs).
+    // The four builds are -1 until a user-data string or the codec tag sets them.
+    uint32_t codec_tag;           // container FourCC, little-endian (0 = none)
+    int divx_version, divx_build, xvid_build, lavc_build;
+    int workaround_bugs;          // MP4_BUG_* (sticky, as in ffmpeg)
+
+    // GMC, per S-VOP (mpeg4_decode_sprite_trajectory).
+    int real_sprite_warping_points;
+    int sprite_offset[2][2];      // [luma/chroma][x/y]
+    int sprite_delta[2][2];
+    int sprite_shift[2];
+
     // Per-VOP state.
-    int pict_type;                // 1=I, 2=P, 3=B (AV_PICTURE_TYPE_*)
+    int pict_type;                // 1=I, 2=P, 3=B, 4=S(GMC) (AV_PICTURE_TYPE_*)
     int qscale;
     int chroma_qscale;
     int y_dc_scale, c_dc_scale;
     int intra_dc_threshold;       // ff_mpeg4_dc_threshold[idx]
     int ac_pred;
-    int interlaced_dct;
+    int interlaced_dct;           // current MB: field DCT (luma rows interleaved)
+    int top_field_first;          // VOP top_field_first (interlaced VOL)
+    int alternate_scan;           // VOP alternate_vertical_scan_flag (interlaced VOL)
     int no_rounding;              // vop_rounding_type (P)
     int f_code;                   // forward MV fcode (P/B)
     int b_code;                   // backward MV fcode (B)
+    int partitioned_frame;        // data_partitioning && not B (decode_vop_header)
 
     // B-VOP timing (ticks); pp_time = TRD (fwd ref -> bwd ref), pb_time = TRB
     // (fwd ref -> this B). Differences cancel any absolute time_base offset, so
     // these are robust to re-seeking. Used by direct-mode MV scaling.
     int time_base, last_time_base, last_non_b_time, pp_time, pb_time;
+    int t_frame;                  // first B's pb_time since the VOL (field time unit)
+    int pp_field_time, pb_field_time;   // pp/pb in fields (field direct mode), uint16 range
 
     // Per-MB state.
     int mb_x, mb_y;
@@ -94,10 +139,12 @@ struct Mp4Decoder {
     int first_slice_line;
     int mb_intra;                 // current MB intra?
     int mb_skipped;               // current MB was skip-coded (P-skip), for B's bwd skip table
-    int mv_type;                  // 0 = 16x16 (1MV), 1 = 8x8 (4MV)
+    int mcsel;                    // current MB is predicted by global motion (S-VOP)
+    int mv_type;                  // 0 = 16x16 (1MV), 1 = 8x8 (4MV), 2 = field (2 x 16x8)
+    int field_select[2][2];       // [dir][field]: reference field of each field MV
     int mv_dir;                   // B only: bit0 = forward, bit1 = backward
     int mv[2][4][2];              // [dir][block][x/y]; P uses mv[0], B uses mv[0]=fwd, mv[1]=bwd
-    int b_last_mv[2][2];          // B running MV predictor [dir][x/y] (reset at mb_x==0)
+    int b_last_mv[2][2][2];       // B running MV predictor [dir][field][x/y] (ffmpeg last_mv)
 
     // DC/AC prediction grids (frame-persistent; +192-style leading guard so the
     // edge predictor OOB reads — which ffmpeg overwrites — never fault).
@@ -133,7 +180,17 @@ struct Mp4Decoder {
     int16_t* bwd_mot; int16_t* bwd_mot_val;  // copy of last I/P motion_val (direct co-located)
     uint8_t* bwd_skip;            // [mb_y*mb_stride + mb_x]
     uint8_t* bwd_is8x8;           // [mb_y*mb_stride + mb_x]
+    uint8_t* bwd_isfield;         // [mb]: co-located P-MB used field MVs (MB_TYPE_INTERLACED)
+    uint8_t* bwd_field_select;    // [mb*2 + field] (ffmpeg next_pic.ref_index[0])
+    int16_t* p_field_mv;          // [mb*4 + field*2 + x/y] (ffmpeg p_field_mv_table)
     int last_output_is_b;         // 1 if the most recent decode produced a B (output = bY/U/V)
+
+    // Data-partitioned VOPs: per-MB state carried from partitions A/B to C
+    // (ffmpeg cur_pic.mb_type / cbp_table / qscale_table / pred_dir_table).
+    uint8_t* dp_mb_type;          // DP_MB_* flags
+    uint8_t* dp_cbp;
+    uint8_t* dp_qscale;           // also the per-MB qscale_table read by the AC-pred rescale
+    uint8_t* dp_pred_dir;
 };
 
 // ── scan / grid setup ──────────────────────────────────────────────────────────
@@ -188,6 +245,8 @@ static inline int mp4_alloc(Mp4Decoder* d) {
     if (total != d->grid_elems) {
         free(d->dc_base); free(d->ac_base); free(d->mot_base); free(d->bwd_mot);
         free(d->bwd_skip); free(d->bwd_is8x8);
+        free(d->bwd_isfield); free(d->bwd_field_select); free(d->p_field_mv);
+        free(d->dp_mb_type); free(d->dp_cbp); free(d->dp_qscale); free(d->dp_pred_dir);
         d->dc_base  = (int16_t*)malloc((size_t)total * sizeof(int16_t));
         d->ac_base  = (int16_t*)malloc((size_t)total * 16 * sizeof(int16_t));
         d->mot_base = (int16_t*)malloc((size_t)total * 2 * sizeof(int16_t));
@@ -195,8 +254,17 @@ static inline int mp4_alloc(Mp4Decoder* d) {
         size_t mbtab = (size_t)d->mb_stride * (d->mb_height + 1);
         d->bwd_skip  = (uint8_t*)calloc(mbtab, 1);
         d->bwd_is8x8 = (uint8_t*)calloc(mbtab, 1);
+        d->bwd_isfield      = (uint8_t*)calloc(mbtab, 1);
+        d->bwd_field_select = (uint8_t*)calloc(mbtab * 2, 1);
+        d->p_field_mv       = (int16_t*)calloc(mbtab * 4, sizeof(int16_t));
+        d->dp_mb_type  = (uint8_t*)calloc(mbtab, 1);
+        d->dp_cbp      = (uint8_t*)calloc(mbtab, 1);
+        d->dp_qscale   = (uint8_t*)calloc(mbtab, 1);
+        d->dp_pred_dir = (uint8_t*)calloc(mbtab, 1);
+        if (!d->bwd_isfield || !d->bwd_field_select || !d->p_field_mv) return MP4_ERR_DATA;
         if (!d->dc_base || !d->ac_base || !d->mot_base || !d->bwd_mot ||
-            !d->bwd_skip || !d->bwd_is8x8) return MP4_ERR_DATA;
+            !d->bwd_skip || !d->bwd_is8x8 || !d->dp_mb_type || !d->dp_cbp ||
+            !d->dp_qscale || !d->dp_pred_dir) return MP4_ERR_DATA;
         d->grid_elems = total;
     }
     d->dc_val  = d->dc_base + lead + d->dc_off;   // == ffmpeg dc_val_base + (b8_stride+1)
@@ -210,7 +278,23 @@ static inline int mp4_alloc(Mp4Decoder* d) {
     mp4_make_scan(ff_zigzag_direct, d->intra_scan, d->intra_raster_end);
     mp4_make_scan(ff_alternate_horizontal_scan, d->h_scan, NULL);
     mp4_make_scan(ff_alternate_vertical_scan, d->v_scan, NULL);
+    d->alternate_scan = 0;
     return MP4_OK;
+}
+
+// Scan tables for the VOP (decode_vop_header): alternate_scan makes the vertical
+// scan both the plain scan (intra without AC prediction, and every inter block)
+// and the "top" AC-prediction scan; the "left" scan is always the vertical one.
+static inline void mp4_set_scans(Mp4Decoder* d, int alternate_scan) {
+    if (d->alternate_scan == alternate_scan) return;
+    d->alternate_scan = alternate_scan;
+    if (alternate_scan) {
+        mp4_make_scan(ff_alternate_vertical_scan, d->intra_scan, d->intra_raster_end);
+        mp4_make_scan(ff_alternate_vertical_scan, d->h_scan, NULL);
+    } else {
+        mp4_make_scan(ff_zigzag_direct, d->intra_scan, d->intra_raster_end);
+        mp4_make_scan(ff_alternate_horizontal_scan, d->h_scan, NULL);
+    }
 }
 
 static inline void mp4_init_block_index(Mp4Decoder* d) {
@@ -284,24 +368,40 @@ static inline int mp4_decode_dc(Mp4Decoder* d, int n, int* dir_ptr) {
     return mp4_get_level_dc(d, n, pred, level);
 }
 
+// libavutil ROUNDED_DIV.
+static inline int mp4_rounded_div(int a, int b) {
+    return (a >= 0 ? a + (b >> 1) : a - (b >> 1)) / b;
+}
+
+// ff_mpeg4_pred_ac. dp_qscale is ffmpeg's cur_pic.qscale_table: the quantizer each
+// already-decoded MB of this picture ended with.
 static inline void mp4_pred_ac(Mp4Decoder* d, int16_t* block, int n, int dir) {
     int16_t* ac_val  = d->ac_val + (size_t)d->block_index[n] * 16;
     int16_t* ac_val1 = ac_val;
     if (d->ac_pred) {
         if (dir == 0) {                 // left
+            const int xy = d->mb_x - 1 + d->mb_y * d->mb_stride;
             ac_val -= 16;
-            for (int i = 1; i < 8; i++) block[i << 3] += ac_val[i];     // idct_perm none
+            if (d->mb_x == 0 || d->qscale == d->dp_qscale[xy] || n == 1 || n == 3) {
+                for (int i = 1; i < 8; i++) block[i << 3] += ac_val[i];     // idct_perm none
+            } else {                    // different qscale: rescale
+                const int nq = d->dp_qscale[xy];
+                for (int i = 1; i < 8; i++) block[i << 3] += mp4_rounded_div(ac_val[i] * nq, d->qscale);
+            }
         } else {                        // top
+            const int xy = d->mb_x + d->mb_y * d->mb_stride - d->mb_stride;
             ac_val -= 16 * d->block_wrap[n];
-            for (int i = 1; i < 8; i++) block[i] += ac_val[i + 8];
+            if (d->mb_y == 0 || d->qscale == d->dp_qscale[xy] || n == 2 || n == 3) {
+                for (int i = 1; i < 8; i++) block[i] += ac_val[i + 8];
+            } else {                    // different qscale: rescale
+                const int nq = d->dp_qscale[xy];
+                for (int i = 1; i < 8; i++) block[i] += mp4_rounded_div(ac_val[i + 8] * nq, d->qscale);
+            }
         }
     }
     for (int i = 1; i < 8; i++) ac_val1[i]     = block[i << 3];   // left col
     for (int i = 1; i < 8; i++) ac_val1[8 + i] = block[i];        // top row
 }
-// NOTE: M1/M2 streams use a single qscale per frame, so the cross-qscale AC
-// rescale branch (ROUNDED_DIV by neighbor qscale) is omitted (add if a corpus
-// stream uses per-MB dquant with intra+ac_pred).
 
 // ── motion vectors (ituh263dec.c:279 / h263.c:182) ─────────────────────────────
 
@@ -371,8 +471,23 @@ static inline int mp4_pred_motion(Mp4Decoder* d, int block, int* px, int* py) {
 static inline void mp4_update_motion_val(Mp4Decoder* d) {
     if (d->mv_type == 1) return;   // 8x8: already written during parse
     int wrap = d->b8_stride, xy = d->block_index[0];
-    int mx = d->mb_intra ? 0 : d->mv[0][0][0];
-    int my = d->mb_intra ? 0 : d->mv[0][0][1];
+    int mx, my;
+    if (d->mb_intra) {
+        mx = my = 0;
+    } else if (d->mv_type == 0) {
+        mx = d->mv[0][0][0];
+        my = d->mv[0][0][1];
+    } else {                       // field: the grid gets the two field MVs combined
+        const int mb_xy = d->mb_y * d->mb_stride + d->mb_x;
+        mx = d->mv[0][0][0] + d->mv[0][1][0];
+        my = d->mv[0][0][1] + d->mv[0][1][1];
+        mx = (mx >> 1) | (mx & 1);
+        for (int i = 0; i < 2; i++) {
+            d->p_field_mv[mb_xy * 4 + i * 2]     = (int16_t)d->mv[0][i][0];
+            d->p_field_mv[mb_xy * 4 + i * 2 + 1] = (int16_t)d->mv[0][i][1];
+            d->bwd_field_select[mb_xy * 2 + i]   = (uint8_t)d->field_select[0][i];
+        }
+    }
     int16_t* m = d->mot_val;
     m[xy*2]=mx; m[xy*2+1]=my;
     m[(xy+1)*2]=mx; m[(xy+1)*2+1]=my;
@@ -383,19 +498,28 @@ static inline void mp4_update_motion_val(Mp4Decoder* d) {
 // ── block decode — intra + inter (mpeg4videodec.c:1381) ────────────────────────
 
 static inline int mp4_decode_block(Mp4Decoder* d, int16_t* block, int n,
-                                   int coded, int intra, int use_intra_dc_vlc) {
+                                   int coded, int intra, int use_intra_dc_vlc, int rvlc) {
     GetBits* gb = &d->gb;
     const RlTab* rl;
     const RL_VLC_ELEM* rl_vlc;
     int bits, qmul, qadd;
     int level, i, last, run, pred = 0, dc_pred_dir = 0;
     const uint8_t* scan_table;
+    int rvlc_scale;
 
     if (intra) {
-        rl = &g_rl_intra; rl_vlc = rl->table; qmul = 1; qadd = 0;
+        rl = rvlc ? &g_rvlc_intra : &g_rl_intra; rl_vlc = rl->table; qmul = 1; qadd = 0;
         if (use_intra_dc_vlc) {
-            level = mp4_decode_dc(d, n, &dc_pred_dir);
-            if (level < 0) return MP4_ERR_DATA;
+            if (d->partitioned_frame) {
+                // DC was decoded in partition A/B; recover it from the dc_val grid.
+                level = d->dc_val[d->block_index[n]];
+                int scale = n < 4 ? d->y_dc_scale : d->c_dc_scale;
+                level = (level + (scale >> 1)) / scale;
+                dc_pred_dir = (d->dp_pred_dir[d->mb_x + d->mb_y * d->mb_stride] << n) & 32;
+            } else {
+                level = mp4_decode_dc(d, n, &dc_pred_dir);
+                if (level < 0) return MP4_ERR_DATA;
+            }
             block[0] = (int16_t)level;
             i = 0;
         } else {
@@ -408,15 +532,36 @@ static inline int mp4_decode_block(Mp4Decoder* d, int16_t* block, int n,
     } else {
         i = -1;
         if (!coded) { d->block_last_index[n] = -1; return MP4_OK; }
-        rl = &g_rl_inter[d->qscale]; rl_vlc = rl->table;
-        qmul = d->qscale << 1; qadd = (d->qscale - 1) | 1;
+        if (d->mpeg_quant) { qmul = 1; qadd = 0; }
+        else               { qmul = d->qscale << 1; qadd = (d->qscale - 1) | 1; }
+        if (rvlc) rl = &g_rvlc_inter;
+        else      rl = &g_rl_inter[d->mpeg_quant ? 0 : d->qscale];
+        rl_vlc = rl->table;
         scan_table = d->intra_scan;
     }
     bits = rl->bits;
+    // RVLC uses ONE qmul=1 inter table (see mp4_tables.h); ffmpeg's rl_vlc[qscale]
+    // copy bakes level*qmul+qadd into every non-escape entry, applied here instead.
+    rvlc_scale = rvlc && !intra && !d->mpeg_quant;
 
     for (;;) {
         get_rl_vlc(gb, rl_vlc, bits, &level, &run);
-        if (level == 0) {                                  // escape
+        if (level != 0 && rvlc_scale) level = level * qmul + qadd;
+        if (level == 0 && rvlc) {                          // RVLC escape
+            if (show_bits(gb, 1) == 0) return MP4_ERR_DATA;   // 1. marker
+            skip_bits(gb, 1);
+            last = (int)get_bits1(gb);
+            run  = (int)get_bits(gb, 6);
+            if (show_bits(gb, 1) == 0) return MP4_ERR_DATA;   // 2. marker
+            skip_bits(gb, 1);
+            level = (int)get_bits(gb, 11);
+            if (show_bits(gb, 5) != 0x10) return MP4_ERR_DATA; // reverse esc
+            skip_bits(gb, 5);
+            level = level * qmul + qadd;
+            int s = show_sign1(gb); level = (level ^ s) - s; skip_bits(gb, 1);
+            i += run + 1;
+            if (last) i += 192;
+        } else if (level == 0) {                           // escape
             uint32_t cache = get_cache(gb);
             if (cache & 0x80000000u) {
                 if (cache & 0x40000000u) {                 // third escape
@@ -481,6 +626,41 @@ static inline void mp4_dequant_h263_intra(Mp4Decoder* d, int16_t* block, int n) 
         int level = block[i];
         if (level) block[i] = (int16_t)(level < 0 ? level * qmul - qadd : level * qmul + qadd);
     }
+}
+
+// MPEG quantization (VOL quant_type 1): dct_unquantize_mpeg2_intra_c (the decoder
+// is not opened bitexact, so no mismatch control on intra) and
+// dct_unquantize_mpeg2_inter_c (mpegvideo_unquantize.c), q_scale_type 0.
+static inline void mp4_dequant_mpeg2_intra(Mp4Decoder* d, int16_t* block, int n) {
+    int qscale = d->qscale << 1;
+    int nCoeffs = d->block_last_index[n];
+    block[0] *= (n < 4) ? d->y_dc_scale : d->c_dc_scale;
+    for (int i = 1; i <= nCoeffs; i++) {
+        int j = d->intra_scan[i];
+        int level = block[j];
+        if (level) {
+            if (level < 0) level = -((int)(-level * qscale * (int)d->intra_matrix[j]) >> 4);
+            else           level =   (int)( level * qscale * (int)d->intra_matrix[j]) >> 4;
+            block[j] = (int16_t)level;
+        }
+    }
+}
+
+static inline void mp4_dequant_mpeg2_inter(Mp4Decoder* d, int16_t* block, int n) {
+    int qscale = d->qscale << 1;
+    int nCoeffs = d->block_last_index[n];
+    int sum = -1;
+    for (int i = 0; i <= nCoeffs; i++) {
+        int j = d->intra_scan[i];
+        int level = block[j];
+        if (level) {
+            if (level < 0) level = -((((-level << 1) + 1) * qscale * (int)d->inter_matrix[j]) >> 5);
+            else           level =   ((( level << 1) + 1) * qscale * (int)d->inter_matrix[j]) >> 5;
+            block[j] = (int16_t)level;
+            sum += level;
+        }
+    }
+    block[63] ^= sum & 1;
 }
 
 static inline int mp4_clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -704,10 +884,594 @@ static inline void mp4_mc_pred(Mp4Decoder* d, uint8_t* destY, uint8_t* destU, ui
     }
 }
 
+// Fetch a bw x bh block of ONE FIELD of `ref` (w x h frame, stride) starting at
+// field row sy / column sx: field row r is frame row 2*(sy+r)+field_select. Each
+// tap is clamped to the FRAME, which is what ffmpeg's field paths do -- they run
+// emulated_edge_mc over the frame rows (17 x 18 at row 2*src_y) and only then step
+// two lines at a time, so a field read above the frame lands on frame row 0
+// whichever field was selected.
+static inline void mp4_fetch_field(uint8_t* dst, int dst_stride, const uint8_t* ref, int ref_stride,
+                                   int w, int h, int sx, int sy, int field_select, int bw, int bh) {
+    for (int r = 0; r < bh; r++) {
+        const uint8_t* row = ref + (size_t)mp4_clampi(2 * (sy + r) + field_select, 0, h - 1) * ref_stride;
+        uint8_t* o = dst + r * dst_stride;
+        for (int c = 0; c < bw; c++) o[c] = row[mp4_clampi(sx + c, 0, w - 1)];
+    }
+}
+
+// Field motion compensation of the current MB for one direction (ffmpeg
+// mpv_motion MV_TYPE_FIELD): two 16x8 field predictions, field i written to the
+// MB's lines of parity i from field field_select[i] of the reference. Half-pel =
+// mpeg_motion_field (mpeg_motion_internal, field_based 1, h 8); qpel = qpel_motion
+// (field_based 1: two 8x8 qpel ops per field, chroma MV from mx/2 and my>>1).
+static inline void mp4_mc_field(Mp4Decoder* d, uint8_t* destY, uint8_t* destU, uint8_t* destV,
+                                const uint8_t* refY, const uint8_t* refU, const uint8_t* refV,
+                                const int mv[4][2], const int field_select[2],
+                                int rnd, int rb, int avg) {
+    const int cw = d->codedW >> 1, ch = d->codedH >> 1;
+    uint8_t ly[17 * 9], cu[9 * 5], cv[9 * 5];
+    for (int i = 0; i < 2; i++) {
+        const int mx = mv[i][0], my = mv[i][1], fs = field_select[i];
+        uint8_t* dy = destY + (size_t)(d->mb_y * 16 + i) * d->yStride + d->mb_x * 16;
+        uint8_t* du = destU + (size_t)(d->mb_y * 8 + i) * d->cStride + d->mb_x * 8;
+        uint8_t* dv = destV + (size_t)(d->mb_y * 8 + i) * d->cStride + d->mb_x * 8;
+        int sx, sy, dxy, usx, usy, uvdxy;
+        if (d->quarter_sample) {
+            dxy = ((my & 3) << 2) | (mx & 3);
+            sx = d->mb_x * 16 + (mx >> 2);
+            sy = d->mb_y * 8 + (my >> 2);
+            int cmx = mx / 2, cmy = my >> 1;
+            cmx = (cmx >> 1) | (cmx & 1);
+            cmy = (cmy >> 1) | (cmy & 1);
+            uvdxy = (cmx & 1) | ((cmy & 1) << 1);
+            cmx >>= 1; cmy >>= 1;
+            usx = d->mb_x * 8 + cmx;
+            usy = d->mb_y * 4 + cmy;
+        } else {
+            dxy = ((my & 1) << 1) | (mx & 1);
+            sx = d->mb_x * 16 + (mx >> 1);
+            sy = d->mb_y * 8 + (my >> 1);
+            if (d->workaround_bugs & MP4_BUG_HPEL_CHROMA) {   // DivX encoders (mpeg_motion_internal)
+                const int cmx = (mx >> 1) | (mx & 1), cmy = my >> 1;
+                uvdxy = ((cmy & 1) << 1) | (cmx & 1);
+                usx = d->mb_x * 8 + (cmx >> 1);
+                usy = d->mb_y * 4 + (cmy >> 1);
+            } else {
+                uvdxy = dxy | (my & 2) | ((mx & 2) >> 1);
+                usx = sx >> 1;
+                usy = sy >> 1;
+            }
+        }
+        mp4_fetch_field(ly, 17, refY, d->yStride, d->codedW, d->codedH, sx, sy, fs, 17, 9);
+        mp4_fetch_field(cu, 9, refU, d->cStride, cw, ch, usx, usy, fs, 9, 5);
+        mp4_fetch_field(cv, 9, refV, d->cStride, cw, ch, usx, usy, fs, 9, 5);
+        if (d->quarter_sample) {
+            qpel_mc_rt(dy,     d->yStride * 2, ly,     17, 8, dxy, rnd, avg);
+            qpel_mc_rt(dy + 8, d->yStride * 2, ly + 8, 17, 8, dxy, rnd, avg);
+        } else {
+            mp4_mc_block_inside(dy, d->yStride * 2, ly, 17, 16, 8, dxy, rb, avg);
+        }
+        mp4_mc_block_inside(du, d->cStride * 2, cu, 9, 8, 4, uvdxy, rb, avg);
+        mp4_mc_block_inside(dv, d->cStride * 2, cv, 9, 8, 4, uvdxy, rb, avg);
+    }
+}
+
+// -- global motion compensation (mpeg4videodec.c mpeg4_decode_sprite_trajectory,
+// get_amv, gmc1_motion, gmc_motion; mpeg4videodsp.c gmc1_c, ff_gmc_c) --
+
+#define MP4_RSHIFT(a, b) ((a) > 0 ? ((a) + ((1 << (b)) >> 1)) >> (b) : ((a) + ((1 << (b)) >> 1) - 1) >> (b))
+#define MP4_ROUNDED_DIV(a, b) (((a) >= 0 ? (a) + ((b) >> 1) : (a) - ((b) >> 1)) / (b))
+
+// One sprite_trajectory length (ff_sprite_trajectory_lens, a canonical code:
+// 00 = 0, 010..110 = 1..5, then 1110 = 6 up to twelve bits for 14).
+static inline int mp4_sprite_trajectory_length(GetBits* gb) {
+    if (show_bits(gb, 2) == 0) { skip_bits(gb, 2); return 0; }
+    const int v = (int)show_bits(gb, 3);
+    skip_bits(gb, 3);
+    if (v != 7) return v - 1;
+    for (int n = 6; n <= 14; n++) if (!get_bits1(gb)) return n;
+    return -1;                                          // no such code
+}
+
+// The warping points of one S(GMC)-VOP -> sprite_offset / sprite_delta / sprite_shift.
+static inline int mp4_decode_sprite_trajectory(Mp4Decoder* ctx) {
+    GetBits* gb = &ctx->gb;
+    int a     = 2 << ctx->sprite_warping_accuracy;
+    int rho   = 3  - ctx->sprite_warping_accuracy;
+    int r     = 16 / a;
+    int alpha = 1;
+    int beta  = 0;
+    int w     = ctx->width;
+    int h     = ctx->height;
+    int min_ab, i, w2, h2, w3, h3;
+    int sprite_ref[4][2];
+    int virtual_ref[2][2];
+    int64_t sprite_offset[2][2];
+    int64_t sprite_delta[2][2];
+    const int divx_500_413 = ctx->divx_version == 500 && ctx->divx_build == 413;
+    const int64_t int_max = 0x7FFFFFFF;
+
+    // only true for rectangle shapes
+    const int vop_ref[4][2] = { { 0, 0 },           { ctx->width, 0 },
+                                { 0, ctx->height }, { ctx->width, ctx->height } };
+    int d[4][2]             = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
+
+    if (w <= 0 || h <= 0)
+        return MP4_ERR_DATA;
+
+    for (i = 0; i < ctx->num_sprite_warping_points; i++) {
+        int length;
+        int x = 0, y = 0;
+
+        length = mp4_sprite_trajectory_length(gb);
+        if (length > 0)
+            x = get_xbits(gb, length);
+
+        if (!divx_500_413)
+            check_marker(gb);                          // before sprite_trajectory
+
+        length = mp4_sprite_trajectory_length(gb);
+        if (length > 0)
+            y = get_xbits(gb, length);
+
+        check_marker(gb);                              // after sprite_trajectory
+        d[i][0] = x;
+        d[i][1] = y;
+    }
+
+    while ((1 << alpha) < w)
+        alpha++;
+    while ((1 << beta) < h)
+        beta++;  /* typo in the MPEG-4 std for the definition of w' and h' */
+    w2 = 1 << alpha;
+    h2 = 1 << beta;
+
+    // Note, the 4th point isn't used for GMC
+    if (divx_500_413) {
+        sprite_ref[0][0] = a * vop_ref[0][0] + d[0][0];
+        sprite_ref[0][1] = a * vop_ref[0][1] + d[0][1];
+        sprite_ref[1][0] = a * vop_ref[1][0] + d[0][0] + d[1][0];
+        sprite_ref[1][1] = a * vop_ref[1][1] + d[0][1] + d[1][1];
+        sprite_ref[2][0] = a * vop_ref[2][0] + d[0][0] + d[2][0];
+        sprite_ref[2][1] = a * vop_ref[2][1] + d[0][1] + d[2][1];
+    } else {
+        sprite_ref[0][0] = (a >> 1) * (2 * vop_ref[0][0] + d[0][0]);
+        sprite_ref[0][1] = (a >> 1) * (2 * vop_ref[0][1] + d[0][1]);
+        sprite_ref[1][0] = (a >> 1) * (2 * vop_ref[1][0] + d[0][0] + d[1][0]);
+        sprite_ref[1][1] = (a >> 1) * (2 * vop_ref[1][1] + d[0][1] + d[1][1]);
+        sprite_ref[2][0] = (a >> 1) * (2 * vop_ref[2][0] + d[0][0] + d[2][0]);
+        sprite_ref[2][1] = (a >> 1) * (2 * vop_ref[2][1] + d[0][1] + d[2][1]);
+    }
+
+    /* The virtual_ref points convert the distance between points from w&h based
+     * to w2&h2 based (of the 2^x form) so shifts replace the per-pixel divides. */
+    virtual_ref[0][0] = (int)(16 * (vop_ref[0][0] + w2) +
+                         MP4_ROUNDED_DIV(((w - w2) *
+                                           (r * sprite_ref[0][0] - 16LL * vop_ref[0][0]) +
+                                      w2 * (r * sprite_ref[1][0] - 16LL * vop_ref[1][0])), w));
+    virtual_ref[0][1] = (int)(16 * vop_ref[0][1] +
+                        MP4_ROUNDED_DIV(((w - w2) *
+                                          (r * sprite_ref[0][1] - 16LL * vop_ref[0][1]) +
+                                     w2 * (r * sprite_ref[1][1] - 16LL * vop_ref[1][1])), w));
+    virtual_ref[1][0] = (int)(16 * vop_ref[0][0] +
+                        MP4_ROUNDED_DIV(((h - h2) * (r * sprite_ref[0][0] - 16LL * vop_ref[0][0]) +
+                                           h2 * (r * sprite_ref[2][0] - 16LL * vop_ref[2][0])), h));
+    virtual_ref[1][1] = (int)(16 * (vop_ref[0][1] + h2) +
+                        MP4_ROUNDED_DIV(((h - h2) * (r * sprite_ref[0][1] - 16LL * vop_ref[0][1]) +
+                                           h2 * (r * sprite_ref[2][1] - 16LL * vop_ref[2][1])), h));
+
+    switch (ctx->num_sprite_warping_points) {
+    case 0:
+        sprite_offset[0][0]    =
+        sprite_offset[0][1]    =
+        sprite_offset[1][0]    =
+        sprite_offset[1][1]    = 0;
+        sprite_delta[0][0]     = a;
+        sprite_delta[0][1]     =
+        sprite_delta[1][0]     = 0;
+        sprite_delta[1][1]     = a;
+        ctx->sprite_shift[0]   =
+        ctx->sprite_shift[1]   = 0;
+        break;
+    case 1:     // GMC only
+        sprite_offset[0][0]    = sprite_ref[0][0] - a * vop_ref[0][0];
+        sprite_offset[0][1]    = sprite_ref[0][1] - a * vop_ref[0][1];
+        sprite_offset[1][0]    = ((sprite_ref[0][0] >> 1) | (sprite_ref[0][0] & 1)) -
+                                 a * (vop_ref[0][0] / 2);
+        sprite_offset[1][1]    = ((sprite_ref[0][1] >> 1) | (sprite_ref[0][1] & 1)) -
+                                 a * (vop_ref[0][1] / 2);
+        sprite_delta[0][0]     = a;
+        sprite_delta[0][1]     =
+        sprite_delta[1][0]     = 0;
+        sprite_delta[1][1]     = a;
+        ctx->sprite_shift[0]   =
+        ctx->sprite_shift[1]   = 0;
+        break;
+    case 2:
+        sprite_offset[0][0]    = ((int64_t)      sprite_ref[0][0] * (1 << (alpha + rho))) +
+                                 ((int64_t) -r * sprite_ref[0][0] + virtual_ref[0][0]) *
+                                 ((int64_t)        -vop_ref[0][0]) +
+                                 ((int64_t)  r * sprite_ref[0][1] - virtual_ref[0][1]) *
+                                 ((int64_t)        -vop_ref[0][1]) + (1 << (alpha + rho - 1));
+        sprite_offset[0][1]    = ((int64_t)      sprite_ref[0][1] * (1 << (alpha + rho))) +
+                                 ((int64_t) -r * sprite_ref[0][1] + virtual_ref[0][1]) *
+                                 ((int64_t)        -vop_ref[0][0]) +
+                                 ((int64_t) -r * sprite_ref[0][0] + virtual_ref[0][0]) *
+                                 ((int64_t)        -vop_ref[0][1]) + (1 << (alpha + rho - 1));
+        sprite_offset[1][0]    = (((int64_t)-r * sprite_ref[0][0] + virtual_ref[0][0]) *
+                                  ((int64_t)-2 *    vop_ref[0][0] + 1) +
+                                  ((int64_t) r * sprite_ref[0][1] - virtual_ref[0][1]) *
+                                  ((int64_t)-2 *    vop_ref[0][1] + 1) + 2 * w2 * r *
+                                   (int64_t)     sprite_ref[0][0] - 16 * w2 + (1 << (alpha + rho + 1)));
+        sprite_offset[1][1]    = (((int64_t)-r * sprite_ref[0][1] + virtual_ref[0][1]) *
+                                  ((int64_t)-2 *    vop_ref[0][0] + 1) +
+                                  ((int64_t)-r * sprite_ref[0][0] + virtual_ref[0][0]) *
+                                  ((int64_t)-2 *    vop_ref[0][1] + 1) + 2 * w2 * r *
+                                  (int64_t)      sprite_ref[0][1] - 16 * w2 + (1 << (alpha + rho + 1)));
+        sprite_delta[0][0] = (-r * sprite_ref[0][0] + virtual_ref[0][0]);
+        sprite_delta[0][1] = (+r * sprite_ref[0][1] - virtual_ref[0][1]);
+        sprite_delta[1][0] = (-r * sprite_ref[0][1] + virtual_ref[0][1]);
+        sprite_delta[1][1] = (-r * sprite_ref[0][0] + virtual_ref[0][0]);
+
+        ctx->sprite_shift[0]  = alpha + rho;
+        ctx->sprite_shift[1]  = alpha + rho + 2;
+        break;
+    case 3:
+        min_ab = alpha < beta ? alpha : beta;
+        w3     = w2 >> min_ab;
+        h3     = h2 >> min_ab;
+        sprite_offset[0][0]    = ((int64_t)sprite_ref[0][0] * (1 << (alpha + beta + rho - min_ab))) +
+                                 ((int64_t)-r * sprite_ref[0][0] + virtual_ref[0][0]) * h3 * (-vop_ref[0][0]) +
+                                 ((int64_t)-r * sprite_ref[0][0] + virtual_ref[1][0]) * w3 * (-vop_ref[0][1]) +
+                                 ((int64_t)1 << (alpha + beta + rho - min_ab - 1));
+        sprite_offset[0][1]    = ((int64_t)sprite_ref[0][1] * (1 << (alpha + beta + rho - min_ab))) +
+                                 ((int64_t)-r * sprite_ref[0][1] + virtual_ref[0][1]) * h3 * (-vop_ref[0][0]) +
+                                 ((int64_t)-r * sprite_ref[0][1] + virtual_ref[1][1]) * w3 * (-vop_ref[0][1]) +
+                                 ((int64_t)1 << (alpha + beta + rho - min_ab - 1));
+        sprite_offset[1][0]    = ((int64_t)-r * sprite_ref[0][0] + virtual_ref[0][0]) * h3 * (-2 * vop_ref[0][0] + 1) +
+                                 ((int64_t)-r * sprite_ref[0][0] + virtual_ref[1][0]) * w3 * (-2 * vop_ref[0][1] + 1) +
+                                  (int64_t)2 * w2 * h3 * r * sprite_ref[0][0] - 16 * w2 * h3 +
+                                 ((int64_t)1 << (alpha + beta + rho - min_ab + 1));
+        sprite_offset[1][1]    = ((int64_t)-r * sprite_ref[0][1] + virtual_ref[0][1]) * h3 * (-2 * vop_ref[0][0] + 1) +
+                                 ((int64_t)-r * sprite_ref[0][1] + virtual_ref[1][1]) * w3 * (-2 * vop_ref[0][1] + 1) +
+                                  (int64_t)2 * w2 * h3 * r * sprite_ref[0][1] - 16 * w2 * h3 +
+                                 ((int64_t)1 << (alpha + beta + rho - min_ab + 1));
+        sprite_delta[0][0] = (-r * (int64_t)sprite_ref[0][0] + virtual_ref[0][0]) * h3;
+        sprite_delta[0][1] = (-r * (int64_t)sprite_ref[0][0] + virtual_ref[1][0]) * w3;
+        sprite_delta[1][0] = (-r * (int64_t)sprite_ref[0][1] + virtual_ref[0][1]) * h3;
+        sprite_delta[1][1] = (-r * (int64_t)sprite_ref[0][1] + virtual_ref[1][1]) * w3;
+
+        ctx->sprite_shift[0]  = alpha + beta + rho - min_ab;
+        ctx->sprite_shift[1]  = alpha + beta + rho - min_ab + 2;
+        break;
+    default:
+        return MP4_ERR_DATA;                           // the VOL parse keeps this in 0..3
+    }
+    /* try to simplify the situation */
+    if (sprite_delta[0][0] == a << ctx->sprite_shift[0] &&
+        sprite_delta[0][1] == 0 &&
+        sprite_delta[1][0] == 0 &&
+        sprite_delta[1][1] == a << ctx->sprite_shift[0]) {
+        sprite_offset[0][0] >>= ctx->sprite_shift[0];
+        sprite_offset[0][1] >>= ctx->sprite_shift[0];
+        sprite_offset[1][0] >>= ctx->sprite_shift[1];
+        sprite_offset[1][1] >>= ctx->sprite_shift[1];
+        sprite_delta[0][0] = a;
+        sprite_delta[0][1] = 0;
+        sprite_delta[1][0] = 0;
+        sprite_delta[1][1] = a;
+        ctx->sprite_shift[0] = 0;
+        ctx->sprite_shift[1] = 0;
+        ctx->real_sprite_warping_points = 1;
+    } else {
+        int shift_y = 16 - ctx->sprite_shift[0];
+        int shift_c = 16 - ctx->sprite_shift[1];
+
+        for (i = 0; i < 2; i++) {
+            if (shift_c < 0 || shift_y < 0 ||
+                llabs(sprite_offset[0][i]) >= int_max >> shift_y  ||
+                llabs(sprite_offset[1][i]) >= int_max >> shift_c  ||
+                llabs( sprite_delta[0][i]) >= int_max >> shift_y  ||
+                llabs( sprite_delta[1][i]) >= int_max >> shift_y
+            ) {
+                goto overflow;                         // too large sprite shift, delta or offset
+            }
+        }
+
+        for (i = 0; i < 2; i++) {
+            sprite_offset[0][i]    *= 1 << shift_y;
+            sprite_offset[1][i]    *= 1 << shift_c;
+            sprite_delta[0][i]     *= 1 << shift_y;
+            sprite_delta[1][i]     *= 1 << shift_y;
+            ctx->sprite_shift[i]     = 16;
+        }
+        for (i = 0; i < 2; i++) {
+            int64_t sd[2] = {
+                sprite_delta[i][0] - a * (1LL<<16),
+                sprite_delta[i][1] - a * (1LL<<16)
+            };
+
+            if (llabs(sprite_offset[0][i] + sprite_delta[i][0] * (w+16LL)) >= int_max ||
+                llabs(sprite_offset[0][i] + sprite_delta[i][1] * (h+16LL)) >= int_max ||
+                llabs(sprite_offset[0][i] + sprite_delta[i][0] * (w+16LL) + sprite_delta[i][1] * (h+16LL)) >= int_max ||
+                llabs(sprite_delta[i][0] * (w+16LL)) >= int_max ||
+                llabs(sprite_delta[i][1] * (h+16LL)) >= int_max ||
+                llabs(sd[0]) >= int_max ||
+                llabs(sd[1]) >= int_max ||
+                llabs(sprite_offset[0][i] + sd[0] * (w+16LL)) >= int_max ||
+                llabs(sprite_offset[0][i] + sd[1] * (h+16LL)) >= int_max ||
+                llabs(sprite_offset[0][i] + sd[0] * (w+16LL) + sd[1] * (h+16LL)) >= int_max
+            ) {
+                goto overflow;                         // overflow on sprite points
+            }
+        }
+        ctx->real_sprite_warping_points = ctx->num_sprite_warping_points;
+    }
+
+    for (i = 0; i < 4; i++) {
+        ctx->sprite_offset[i&1][i>>1] = (int)sprite_offset[i&1][i>>1];
+        ctx->sprite_delta [i&1][i>>1] = (int)sprite_delta [i&1][i>>1];
+    }
+
+    return MP4_OK;
+overflow:
+    memset(ctx->sprite_offset, 0, sizeof(ctx->sprite_offset));
+    memset(ctx->sprite_delta,  0, sizeof(ctx->sprite_delta));
+    return MP4_ERR_UNSUP;
+}
+
+// The average motion vector of a GMC macroblock (get_amv); n = 0 for x, 1 for y.
+// It is what the MV grid stores for the MB, so neighbors and B direct mode predict from it.
+static inline int mp4_get_amv(Mp4Decoder* ctx, int n) {
+    int x, y, mb_v, sum, dx, dy, shift;
+    int len     = 1 << (ctx->f_code + 4);
+    const int a = ctx->sprite_warping_accuracy;
+
+    if (ctx->real_sprite_warping_points == 1) {
+        if (ctx->divx_version == 500 && ctx->divx_build == 413 && a >= ctx->quarter_sample)
+            sum = ctx->sprite_offset[0][n] / (1 << (a - ctx->quarter_sample));
+        else
+            sum = MP4_RSHIFT(ctx->sprite_offset[0][n] * (1 << ctx->quarter_sample), a);
+    } else {
+        dx    = ctx->sprite_delta[n][0];
+        dy    = ctx->sprite_delta[n][1];
+        shift = ctx->sprite_shift[0];
+        if (n)
+            dy -= 1 << (shift + a + 1);
+        else
+            dx -= 1 << (shift + a + 1);
+        mb_v = (int)(ctx->sprite_offset[0][n] + dx * ctx->mb_x * 16U + dy * ctx->mb_y * 16U);
+
+        sum = 0;
+        for (y = 0; y < 16; y++) {
+            int v;
+
+            v = (int)(mb_v + (unsigned)dy * y);
+            for (x = 0; x < 16; x++) {
+                sum += v >> shift;
+                v   += dx;
+            }
+        }
+        sum = MP4_RSHIFT(sum, a + 8 - ctx->quarter_sample);
+    }
+
+    if (sum < -len)
+        sum = -len;
+    else if (sum >= len)
+        sum = len - 1;
+
+    return sum;
+}
+
+// bw x bh block of `ref` (w x h, stride) at (sx, sy), every tap clamped to the plane
+// -- ffmpeg's emulated_edge_mc over h_edge_pos x v_edge_pos.
+static inline void mp4_fetch_clamped(uint8_t* dst, int dst_stride, const uint8_t* ref, int ref_stride,
+                                     int w, int h, int sx, int sy, int bw, int bh) {
+    for (int r = 0; r < bh; r++) {
+        const uint8_t* row = ref + (size_t)mp4_clampi(sy + r, 0, h - 1) * ref_stride;
+        uint8_t* o = dst + r * dst_stride;
+        for (int c = 0; c < bw; c++) o[c] = row[mp4_clampi(sx + c, 0, w - 1)];
+    }
+}
+
+// gmc1_c: 8 columns x h rows, 1/16-pel bilinear.
+static inline void mp4_gmc1(uint8_t* dst, int dst_stride, const uint8_t* src, int stride, int h,
+                            int x16, int y16, int rounder) {
+    const int A = (16 - x16) * (16 - y16);
+    const int B = (x16)      * (16 - y16);
+    const int C = (16 - x16) * (y16);
+    const int D = (x16)      * (y16);
+    for (int i = 0; i < h; i++) {
+        for (int x = 0; x < 8; x++)
+            dst[x] = (uint8_t)((A * src[x] + B * src[x + 1] + C * src[stride + x] + D * src[stride + x + 1] + rounder) >> 8);
+        dst += dst_stride;
+        src += stride;
+    }
+}
+
+// ff_gmc_c: 8 columns x h rows of the affine warp, each tap clipped to the plane.
+static inline void mp4_gmc(uint8_t* dst, int dst_stride, const uint8_t* src, int stride, int h, int ox, int oy,
+                           int dxx, int dxy, int dyx, int dyy, int shift, int r,
+                           int width, int height) {
+    int y, vx, vy;
+    const int s = 1 << shift;
+
+    width--;
+    height--;
+
+    for (y = 0; y < h; y++) {
+        int x;
+
+        vx = ox;
+        vy = oy;
+        for (x = 0; x < 8; x++) {
+            int index;
+            int src_x  = vx >> 16;
+            int src_y  = vy >> 16;
+            int frac_x = src_x & (s - 1);
+            int frac_y = src_y & (s - 1);
+
+            src_x >>= shift;
+            src_y >>= shift;
+
+            if ((unsigned) src_x < (unsigned) width) {
+                if ((unsigned) src_y < (unsigned) height) {
+                    index = src_x + src_y * stride;
+                    dst[y * dst_stride + x] = (uint8_t)(
+                        ((src[index]                        * (s - frac_x) +
+                          src[index + 1]          * frac_x) * (s - frac_y) +
+                         (src[index + stride]               * (s - frac_x) +
+                          src[index + stride + 1] * frac_x) *      frac_y  +
+                         r) >> (shift * 2));
+                } else {
+                    index = src_x + mp4_clampi(src_y, 0, height) * stride;
+                    dst[y * dst_stride + x] = (uint8_t)(
+                        ((src[index]               * (s - frac_x) +
+                          src[index + 1] * frac_x) *  s           +
+                         r) >> (shift * 2));
+                }
+            } else {
+                if ((unsigned) src_y < (unsigned) height) {
+                    index = mp4_clampi(src_x, 0, width) + src_y * stride;
+                    dst[y * dst_stride + x] = (uint8_t)(
+                        ((src[index]                    * (s - frac_y) +
+                          src[index + stride] * frac_y) *  s           +
+                         r) >> (shift * 2));
+                } else {
+                    index = mp4_clampi(src_x, 0, width) +
+                            mp4_clampi(src_y, 0, height) * stride;
+                    dst[y * dst_stride + x] = src[index];
+                }
+            }
+
+            vx += dxx;
+            vy += dyx;
+        }
+        ox += dxy;
+        oy += dyy;
+    }
+}
+
+// One warping point: the whole MB moves by sprite_offset at 1/16-pel (gmc1_motion).
+static inline void mp4_gmc1_motion(Mp4Decoder* d, uint8_t* dest_y, uint8_t* dest_cb, uint8_t* dest_cr,
+                                   const uint8_t* refY, const uint8_t* refU, const uint8_t* refV) {
+    const int cw = d->codedW >> 1, ch = d->codedH >> 1;
+    uint8_t buf[17 * 17];
+    int src_x, src_y, motion_x, motion_y;
+
+    motion_x   = d->sprite_offset[0][0];
+    motion_y   = d->sprite_offset[0][1];
+    src_x      = d->mb_x * 16 + (motion_x >> (d->sprite_warping_accuracy + 1));
+    src_y      = d->mb_y * 16 + (motion_y >> (d->sprite_warping_accuracy + 1));
+    motion_x *= 1 << (3 - d->sprite_warping_accuracy);
+    motion_y *= 1 << (3 - d->sprite_warping_accuracy);
+    src_x      = mp4_clampi(src_x, -16, d->width);
+    if (src_x == d->width)
+        motion_x = 0;
+    src_y = mp4_clampi(src_y, -16, d->height);
+    if (src_y == d->height)
+        motion_y = 0;
+
+    mp4_fetch_clamped(buf, 17, refY, d->yStride, d->codedW, d->codedH, src_x, src_y, 17, 17);
+
+    if ((motion_x | motion_y) & 7) {
+        mp4_gmc1(dest_y,     d->yStride, buf,     17, 16, motion_x & 15, motion_y & 15, 128 - d->no_rounding);
+        mp4_gmc1(dest_y + 8, d->yStride, buf + 8, 17, 16, motion_x & 15, motion_y & 15, 128 - d->no_rounding);
+    } else {
+        const int dxy = ((motion_x >> 3) & 1) | ((motion_y >> 2) & 2);
+        mp4_mc_block_inside(dest_y, d->yStride, buf, 17, 16, 16, dxy, d->no_rounding ? 0 : 1, 0);
+    }
+
+    motion_x   = d->sprite_offset[1][0];
+    motion_y   = d->sprite_offset[1][1];
+    src_x      = d->mb_x * 8 + (motion_x >> (d->sprite_warping_accuracy + 1));
+    src_y      = d->mb_y * 8 + (motion_y >> (d->sprite_warping_accuracy + 1));
+    motion_x  *= 1 << (3 - d->sprite_warping_accuracy);
+    motion_y  *= 1 << (3 - d->sprite_warping_accuracy);
+    src_x      = mp4_clampi(src_x, -8, d->width >> 1);
+    if (src_x == d->width >> 1)
+        motion_x = 0;
+    src_y = mp4_clampi(src_y, -8, d->height >> 1);
+    if (src_y == d->height >> 1)
+        motion_y = 0;
+
+    mp4_fetch_clamped(buf, 9, refU, d->cStride, cw, ch, src_x, src_y, 9, 9);
+    mp4_gmc1(dest_cb, d->cStride, buf, 9, 8, motion_x & 15, motion_y & 15, 128 - d->no_rounding);
+    mp4_fetch_clamped(buf, 9, refV, d->cStride, cw, ch, src_x, src_y, 9, 9);
+    mp4_gmc1(dest_cr, d->cStride, buf, 9, 8, motion_x & 15, motion_y & 15, 128 - d->no_rounding);
+}
+
+// Two or three warping points: the affine warp per pixel (gmc_motion).
+static inline void mp4_gmc_motion(Mp4Decoder* d, uint8_t* dest_y, uint8_t* dest_cb, uint8_t* dest_cr,
+                                  const uint8_t* refY, const uint8_t* refU, const uint8_t* refV) {
+    const int a = d->sprite_warping_accuracy;
+    const int h_edge_pos = d->codedW, v_edge_pos = d->codedH;
+    const int rounder = (1 << (2 * a + 1)) - d->no_rounding;
+    int ox, oy;
+
+    ox = d->sprite_offset[0][0] + d->sprite_delta[0][0] * d->mb_x * 16 +
+         d->sprite_delta[0][1] * d->mb_y * 16;
+    oy = d->sprite_offset[0][1] + d->sprite_delta[1][0] * d->mb_x * 16 +
+         d->sprite_delta[1][1] * d->mb_y * 16;
+
+    mp4_gmc(dest_y, d->yStride, refY, d->yStride, 16,
+            ox, oy,
+            d->sprite_delta[0][0], d->sprite_delta[0][1],
+            d->sprite_delta[1][0], d->sprite_delta[1][1],
+            a + 1, rounder, h_edge_pos, v_edge_pos);
+    mp4_gmc(dest_y + 8, d->yStride, refY, d->yStride, 16,
+            ox + d->sprite_delta[0][0] * 8,
+            oy + d->sprite_delta[1][0] * 8,
+            d->sprite_delta[0][0], d->sprite_delta[0][1],
+            d->sprite_delta[1][0], d->sprite_delta[1][1],
+            a + 1, rounder, h_edge_pos, v_edge_pos);
+
+    ox = d->sprite_offset[1][0] + d->sprite_delta[0][0] * d->mb_x * 8 +
+         d->sprite_delta[0][1] * d->mb_y * 8;
+    oy = d->sprite_offset[1][1] + d->sprite_delta[1][0] * d->mb_x * 8 +
+         d->sprite_delta[1][1] * d->mb_y * 8;
+
+    mp4_gmc(dest_cb, d->cStride, refU, d->cStride, 8,
+            ox, oy,
+            d->sprite_delta[0][0], d->sprite_delta[0][1],
+            d->sprite_delta[1][0], d->sprite_delta[1][1],
+            a + 1, rounder, (h_edge_pos + 1) >> 1, (v_edge_pos + 1) >> 1);
+    mp4_gmc(dest_cr, d->cStride, refV, d->cStride, 8,
+            ox, oy,
+            d->sprite_delta[0][0], d->sprite_delta[0][1],
+            d->sprite_delta[1][0], d->sprite_delta[1][1],
+            a + 1, rounder, (h_edge_pos + 1) >> 1, (v_edge_pos + 1) >> 1);
+}
+
+// Global-motion prediction of the current MB (ff_mpeg4_mcsel_motion).
+static inline void mp4_mcsel_motion(Mp4Decoder* d, uint8_t* destY, uint8_t* destU, uint8_t* destV,
+                                    const uint8_t* refY, const uint8_t* refU, const uint8_t* refV) {
+    uint8_t* dy = destY + (size_t)(d->mb_y * 16) * d->yStride + d->mb_x * 16;
+    uint8_t* du = destU + (size_t)(d->mb_y * 8)  * d->cStride + d->mb_x * 8;
+    uint8_t* dv = destV + (size_t)(d->mb_y * 8)  * d->cStride + d->mb_x * 8;
+    if (d->real_sprite_warping_points == 1)
+        mp4_gmc1_motion(d, dy, du, dv, refY, refU, refV);
+    else
+        mp4_gmc_motion(d, dy, du, dv, refY, refU, refV);
+}
+
+// One direction's prediction for the current MB: frame (16x16 / 8x8) or field.
+static inline void mp4_mc_dir(Mp4Decoder* d, uint8_t* destY, uint8_t* destU, uint8_t* destV,
+                              const uint8_t* refY, const uint8_t* refU, const uint8_t* refV,
+                              int dir, int rnd, int rb, int avg) {
+    if (d->mv_type == 2)
+        mp4_mc_field(d, destY, destU, destV, refY, refU, refV, d->mv[dir], d->field_select[dir], rnd, rb, avg);
+    else
+        mp4_mc_pred(d, destY, destU, destV, refY, refU, refV, d->mv[dir], d->mv_type, rnd, rb, avg);
+}
+
 // Block destination pointer within the given base planes (cur=y/u/v or B=bY/bU/bV).
+// Field DCT (interlaced_dct): the four luma blocks are the top field's and the
+// bottom field's halves, each on every other line (ffmpeg dct_linesize/dct_offset).
 static inline void mp4_block_dest_in(Mp4Decoder* d, uint8_t* baseY, uint8_t* baseU, uint8_t* baseV,
                                      int n, uint8_t** dest, int* stride) {
-    if (n < 4)       { *stride = d->yStride; *dest = baseY + (size_t)(d->mb_y * 16 + (n >> 1) * 8) * d->yStride + d->mb_x * 16 + (n & 1) * 8; }
+    if (n < 4 && d->interlaced_dct) { *stride = d->yStride * 2; *dest = baseY + (size_t)(d->mb_y * 16 + (n >> 1)) * d->yStride + d->mb_x * 16 + (n & 1) * 8; }
+    else if (n < 4)  { *stride = d->yStride; *dest = baseY + (size_t)(d->mb_y * 16 + (n >> 1) * 8) * d->yStride + d->mb_x * 16 + (n & 1) * 8; }
     else if (n == 4) { *stride = d->cStride; *dest = baseU + (size_t)(d->mb_y * 8) * d->cStride + d->mb_x * 8; }
     else             { *stride = d->cStride; *dest = baseV + (size_t)(d->mb_y * 8) * d->cStride + d->mb_x * 8; }
 }
@@ -729,17 +1493,22 @@ static inline void mp4_idct_add_stub(uint8_t* dest, int stride, int16_t* b) { (v
 static inline void mp4_reconstruct_mb(Mp4Decoder* d) {
     if (d->mb_intra) {
         for (int n = 0; n < 6; n++) {
-            mp4_dequant_h263_intra(d, d->block[n], n);
+            if (d->mpeg_quant) mp4_dequant_mpeg2_intra(d, d->block[n], n);
+            else               mp4_dequant_h263_intra(d, d->block[n], n);
             uint8_t* dest; int stride; mp4_block_dest_in(d, d->y, d->u, d->v, n, &dest, &stride);
             MP4_IDCT8_PUT(dest, stride, d->block[n]);
         }
     } else {
         int rb = d->no_rounding ? 0 : 1;
-        mp4_mc_pred(d, d->y, d->u, d->v, d->refY, d->refU, d->refV, d->mv[0], d->mv_type, !d->no_rounding, rb, 0);
+        if (d->mcsel && d->mv_type == 0)        // mpv_motion: mcsel only counts for 16x16
+            mp4_mcsel_motion(d, d->y, d->u, d->v, d->refY, d->refU, d->refV);
+        else
+            mp4_mc_dir(d, d->y, d->u, d->v, d->refY, d->refU, d->refV, 0, !d->no_rounding, rb, 0);
         for (int n = 0; n < 6; n++) {
             if (d->block_last_index[n] < 0) continue;   // not coded (incl. skip)
+            if (d->mpeg_quant) mp4_dequant_mpeg2_inter(d, d->block[n], n);
             uint8_t* dest; int stride; mp4_block_dest_in(d, d->y, d->u, d->v, n, &dest, &stride);
-            MP4_IDCT8_ADD(dest, stride, d->block[n]);    // inter blocks arrive pre-dequantized
+            MP4_IDCT8_ADD(dest, stride, d->block[n]);    // H.263 quant: pre-dequantized in the RL
         }
     }
 }
@@ -751,14 +1520,15 @@ static inline void mp4_reconstruct_mb(Mp4Decoder* d) {
 static inline void mp4_reconstruct_mb_b(Mp4Decoder* d) {
     int did_fwd = 0;
     if (d->mv_dir & 1) {                                  // MV_DIR_FORWARD
-        mp4_mc_pred(d, d->bY, d->bU, d->bV, d->refY, d->refU, d->refV, d->mv[0], d->mv_type, 1, 1, 0);
+        mp4_mc_dir(d, d->bY, d->bU, d->bV, d->refY, d->refU, d->refV, 0, 1, 1, 0);
         did_fwd = 1;
     }
     if (d->mv_dir & 2) {                                  // MV_DIR_BACKWARD
-        mp4_mc_pred(d, d->bY, d->bU, d->bV, d->y, d->u, d->v, d->mv[1], d->mv_type, 1, 1, did_fwd);
+        mp4_mc_dir(d, d->bY, d->bU, d->bV, d->y, d->u, d->v, 1, 1, 1, did_fwd);
     }
     for (int n = 0; n < 6; n++) {
         if (d->block_last_index[n] < 0) continue;
+        if (d->mpeg_quant) mp4_dequant_mpeg2_inter(d, d->block[n], n);
         uint8_t* dest; int stride; mp4_block_dest_in(d, d->bY, d->bU, d->bV, n, &dest, &stride);
         MP4_IDCT8_ADD(dest, stride, d->block[n]);
     }
@@ -777,10 +1547,10 @@ static inline int mp4_decode_intra_blocks(Mp4Decoder* d, int cbpc, int dquant) {
     if (dquant)
         mp4_set_qscale(d, d->qscale + (int8_t)mp4_quant_tab[get_bits(&d->gb, 2)]);
     if (!d->progressive_sequence)
-        d->interlaced_dct = (int)get_bits1(&d->gb);   // gated (progressive) but read
+        d->interlaced_dct = (int)get_bits1(&d->gb);
     memset(d->block, 0, sizeof(d->block));
     for (int n = 0; n < 6; n++) {
-        if (mp4_decode_block(d, d->block[n], n, cbp & 32, 1, use_intra_dc_vlc) < 0)
+        if (mp4_decode_block(d, d->block[n], n, cbp & 32, 1, use_intra_dc_vlc, 0) < 0)
             return MP4_ERR_DATA;
         cbp += cbp;
     }
@@ -798,9 +1568,19 @@ static inline int mp4_decode_mb_i(Mp4Decoder* d) {
 }
 
 static inline int mp4_decode_mb_p(Mp4Decoder* d) {
-    if (get_bits1(&d->gb)) {                    // not_coded -> skip MB (mv 0,0, no residual)
-        d->mb_intra = 0; d->mv_type = 0; d->mb_skipped = 1;
-        d->mv[0][0][0] = d->mv[0][0][1] = 0;
+    const int gmc = d->pict_type == PICT_S;     // an S-VOP is only decoded as a GMC VOP
+    if (get_bits1(&d->gb)) {                    // not_coded -> skip MB (no residual)
+        d->mb_intra = 0; d->mv_type = 0;
+        if (gmc) {                              // S: the global motion, and B-VOPs do not skip it
+            d->mcsel = 1;
+            d->mv[0][0][0] = mp4_get_amv(d, 0);
+            d->mv[0][0][1] = mp4_get_amv(d, 1);
+            d->mb_skipped = 0;
+        } else {                                // P: mv 0,0
+            d->mcsel = 0;
+            d->mv[0][0][0] = d->mv[0][0][1] = 0;
+            d->mb_skipped = 1;
+        }
         for (int n = 0; n < 6; n++) d->block_last_index[n] = -1;
         return MP4_OK;
     }
@@ -815,14 +1595,31 @@ static inline int mp4_decode_mb_p(Mp4Decoder* d) {
 
     d->mb_intra = 0;
     memset(d->block, 0, sizeof(d->block));
+    d->mcsel = (gmc && (cbpc & 16) == 0) ? (int)get_bits1(&d->gb) : 0;
     int cbpy = get_vlc2(&d->gb, g_cbpy.table, g_cbpy.bits) ^ 0x0F;  // INVERTED for inter
     if (cbpy < 0) return MP4_ERR_DATA;
     int cbp = (cbpc & 3) | (cbpy << 2);
     if (dquant)
         mp4_set_qscale(d, d->qscale + (int8_t)mp4_quant_tab[get_bits(&d->gb, 2)]);
-    // progressive: no interlaced_dct
+    // XVIX-tagged streams write the field-DCT bit for an uncoded MB too.
+    if (!d->progressive_sequence && (cbp || (d->workaround_bugs & MP4_BUG_XVID_ILACE)))
+        d->interlaced_dct = (int)get_bits1(&d->gb);
 
-    if ((cbpc & 16) == 0) {                     // 1MV (16x16)
+    if ((cbpc & 16) == 0 && d->mcsel) {         // 16x16 global motion prediction
+        d->mv_type = 0;
+        d->mv[0][0][0] = mp4_get_amv(d, 0);
+        d->mv[0][0][1] = mp4_get_amv(d, 1);
+    } else if ((cbpc & 16) == 0 && !d->progressive_sequence && get_bits1(&d->gb)) {
+        d->mv_type = 2;                         // 16x8 field motion prediction
+        d->field_select[0][0] = (int)get_bits1(&d->gb);
+        d->field_select[0][1] = (int)get_bits1(&d->gb);
+        int px, py; mp4_pred_motion(d, 0, &px, &py);
+        for (int i = 0; i < 2; i++) {
+            int mx = mp4_decode_motion(d, px, d->f_code);     if (mx >= 0xffff) return MP4_ERR_DATA;
+            int my = mp4_decode_motion(d, py / 2, d->f_code); if (my >= 0xffff) return MP4_ERR_DATA;
+            d->mv[0][i][0] = mx; d->mv[0][i][1] = my;
+        }
+    } else if ((cbpc & 16) == 0) {              // 1MV (16x16)
         d->mv_type = 0;
         int px, py; mp4_pred_motion(d, 0, &px, &py);
         int mx = mp4_decode_motion(d, px, d->f_code); if (mx >= 0xffff) return MP4_ERR_DATA;
@@ -840,7 +1637,7 @@ static inline int mp4_decode_mb_p(Mp4Decoder* d) {
     }
 
     for (int n = 0; n < 6; n++) {
-        if (mp4_decode_block(d, d->block[n], n, cbp & 32, 0, 0) < 0)
+        if (mp4_decode_block(d, d->block[n], n, cbp & 32, 0, 0, 0) < 0)
             return MP4_ERR_DATA;
         cbp += cbp;
     }
@@ -882,6 +1679,28 @@ static inline void mp4_set_direct_mv(Mp4Decoder* d, int mx, int my) {
     if (d->bwd_is8x8[mb_index]) {
         d->mv_type = 1;
         for (int i = 0; i < 4; i++) mp4_set_one_direct_mv(d, mx, my, i);
+    } else if (d->bwd_isfield[mb_index]) {     // co-located MB has field MVs
+        d->mv_type = 2;
+        for (int i = 0; i < 2; i++) {
+            const int field_select = d->bwd_field_select[mb_index * 2 + i];
+            d->field_select[0][i] = field_select;
+            d->field_select[1][i] = i;
+            int time_pp, time_pb;              // uint16_t in ffmpeg
+            if (d->top_field_first) {
+                time_pp = (d->pp_field_time - field_select + i) & 0xFFFF;
+                time_pb = (d->pb_field_time - field_select + i) & 0xFFFF;
+            } else {
+                time_pp = (d->pp_field_time + field_select - i) & 0xFFFF;
+                time_pb = (d->pb_field_time + field_select - i) & 0xFFFF;
+            }
+            if (time_pp == 0) time_pp = 1;     // never on a stream ffmpeg decodes (it would trap)
+            const int p_mx = d->p_field_mv[mb_index * 4 + i * 2];
+            const int p_my = d->p_field_mv[mb_index * 4 + i * 2 + 1];
+            d->mv[0][i][0] = p_mx * time_pb / time_pp + mx;
+            d->mv[0][i][1] = p_my * time_pb / time_pp + my;
+            d->mv[1][i][0] = mx ? d->mv[0][i][0] - p_mx : p_mx * (time_pb - time_pp) / time_pp;
+            d->mv[1][i][1] = my ? d->mv[0][i][1] - p_my : p_my * (time_pb - time_pp) / time_pp;
+        }
     } else {
         mp4_set_one_direct_mv(d, mx, my, 0);
         for (int dir = 0; dir < 2; dir++)
@@ -900,8 +1719,8 @@ static inline int mp4_decode_mb_type_b(GetBits* gb) {
 static inline int mp4_decode_mb_b(Mp4Decoder* d) {
     int mb_index = d->mb_x + d->mb_y * d->mb_stride;
     d->mb_intra = 0;
-    if (d->mb_x == 0)
-        d->b_last_mv[0][0] = d->b_last_mv[0][1] = d->b_last_mv[1][0] = d->b_last_mv[1][1] = 0;
+    d->mcsel = 0;                               // B-VOPs never contain true GMC blocks
+    if (d->mb_x == 0) memset(d->b_last_mv, 0, sizeof(d->b_last_mv));
 
     // B-skip: co-located P-MB was skipped -> forward MV(0,0), no residual.
     if (d->bwd_skip[mb_index]) {
@@ -911,7 +1730,7 @@ static inline int mp4_decode_mb_b(Mp4Decoder* d) {
         return MP4_OK;
     }
 
-    int cbp = 0, is_direct, direct_skip = 0, sym = -1;
+    int cbp = 0, is_direct, direct_skip = 0, sym = -1, field_mv = 0;
     if (get_bits1(&d->gb)) {                    // modb1: direct, no coded vectors
         is_direct = 1; direct_skip = 1;
     } else {
@@ -924,22 +1743,46 @@ static inline int mp4_decode_mb_b(Mp4Decoder* d) {
         if (!is_direct && cbp) {               // dquant
             if (get_bits1(&d->gb)) mp4_set_qscale(d, d->qscale + (get_bits1(&d->gb) ? 2 : -2));
         }
-        d->mv_dir = 0;
-        if (!is_direct) {                      // explicit 16x16 fwd/bwd/bidir
-            d->mv_type = 0;
-            if (sym == 1 || sym == 3) {        // forward
-                d->mv_dir |= 1;
-                int mx = mp4_decode_motion(d, d->b_last_mv[0][0], d->f_code); if (mx >= 0xffff) return MP4_ERR_DATA;
-                int my = mp4_decode_motion(d, d->b_last_mv[0][1], d->f_code); if (my >= 0xffff) return MP4_ERR_DATA;
-                d->b_last_mv[0][0] = d->mv[0][0][0] = mx;
-                d->b_last_mv[0][1] = d->mv[0][0][1] = my;
+        const int has_fwd = (sym == 1 || sym == 3), has_bwd = (sym == 1 || sym == 2);
+        if (!d->progressive_sequence) {
+            if (cbp) d->interlaced_dct = (int)get_bits1(&d->gb);
+            if (!is_direct && get_bits1(&d->gb)) {     // field MVs
+                field_mv = 1;
+                if (has_fwd) {
+                    d->field_select[0][0] = (int)get_bits1(&d->gb);
+                    d->field_select[0][1] = (int)get_bits1(&d->gb);
+                }
+                if (has_bwd) {
+                    d->field_select[1][0] = (int)get_bits1(&d->gb);
+                    d->field_select[1][1] = (int)get_bits1(&d->gb);
+                }
             }
-            if (sym == 1 || sym == 2) {        // backward
-                d->mv_dir |= 2;
-                int mx = mp4_decode_motion(d, d->b_last_mv[1][0], d->b_code); if (mx >= 0xffff) return MP4_ERR_DATA;
-                int my = mp4_decode_motion(d, d->b_last_mv[1][1], d->b_code); if (my >= 0xffff) return MP4_ERR_DATA;
-                d->b_last_mv[1][0] = d->mv[1][0][0] = mx;
-                d->b_last_mv[1][1] = d->mv[1][0][1] = my;
+        }
+        d->mv_dir = 0;
+        if (!is_direct && !field_mv) {         // explicit 16x16 fwd/bwd/bidir
+            d->mv_type = 0;
+            for (int dir = 0; dir < 2; dir++) {
+                if (!(dir ? has_bwd : has_fwd)) continue;
+                const int code = dir ? d->b_code : d->f_code;
+                d->mv_dir |= 1 << dir;
+                int mx = mp4_decode_motion(d, d->b_last_mv[dir][0][0], code); if (mx >= 0xffff) return MP4_ERR_DATA;
+                int my = mp4_decode_motion(d, d->b_last_mv[dir][0][1], code); if (my >= 0xffff) return MP4_ERR_DATA;
+                d->b_last_mv[dir][1][0] = d->b_last_mv[dir][0][0] = d->mv[dir][0][0] = mx;
+                d->b_last_mv[dir][1][1] = d->b_last_mv[dir][0][1] = d->mv[dir][0][1] = my;
+            }
+        } else if (!is_direct) {               // explicit field fwd/bwd/bidir
+            d->mv_type = 2;
+            for (int dir = 0; dir < 2; dir++) {
+                if (!(dir ? has_bwd : has_fwd)) continue;
+                const int code = dir ? d->b_code : d->f_code;
+                d->mv_dir |= 1 << dir;
+                for (int i = 0; i < 2; i++) {
+                    int mx = mp4_decode_motion(d, d->b_last_mv[dir][i][0], code);     if (mx >= 0xffff) return MP4_ERR_DATA;
+                    int my = mp4_decode_motion(d, d->b_last_mv[dir][i][1] / 2, code); if (my >= 0xffff) return MP4_ERR_DATA;
+                    d->b_last_mv[dir][i][0] = d->mv[dir][i][0] = mx;
+                    d->mv[dir][i][1] = my;
+                    d->b_last_mv[dir][i][1] = my * 2;
+                }
             }
         }
     }
@@ -956,16 +1799,16 @@ static inline int mp4_decode_mb_b(Mp4Decoder* d) {
     }
 
     for (int n = 0; n < 6; n++) {
-        if (mp4_decode_block(d, d->block[n], n, cbp & 32, 0, 0) < 0) return MP4_ERR_DATA;
+        if (mp4_decode_block(d, d->block[n], n, cbp & 32, 0, 0, 0) < 0) return MP4_ERR_DATA;
         cbp += cbp;
     }
     return MP4_OK;
 }
 
 static inline int mp4_decode_mb(Mp4Decoder* d) {
-    if (d->pict_type == 1) return mp4_decode_mb_i(d);
-    if (d->pict_type == 2) return mp4_decode_mb_p(d);
-    return mp4_decode_mb_b(d);
+    if (d->pict_type == PICT_I) return mp4_decode_mb_i(d);
+    if (d->pict_type == PICT_B) return mp4_decode_mb_b(d);
+    return mp4_decode_mb_p(d);                  // P and S
 }
 
 // ── video packet (resync marker) handling — needed because the encoder splits
@@ -983,7 +1826,7 @@ static inline void mp4_clean_buffers(Mp4Decoder* d) {
     memset(d->ac_val + (size_t)l_xy * 16, 0, (size_t)(l_wrap * 2 + 1) * 16 * sizeof(int16_t));
     memset(d->ac_val + (size_t)u_xy * 16, 0, (size_t)(c_wrap + 1) * 16 * sizeof(int16_t));
     memset(d->ac_val + (size_t)v_xy * 16, 0, (size_t)(c_wrap + 1) * 16 * sizeof(int16_t));
-    d->b_last_mv[0][0] = d->b_last_mv[0][1] = d->b_last_mv[1][0] = d->b_last_mv[1][1] = 0;
+    d->b_last_mv[0][0][0] = d->b_last_mv[0][0][1] = d->b_last_mv[1][0][0] = d->b_last_mv[1][0][1] = 0;
 }
 
 // Resync-marker prefix length (ff_mpeg4_get_video_packet_prefix_length): I=16,
@@ -1059,9 +1902,278 @@ static inline int mp4_consume_video_packet(Mp4Decoder* d) {
         get_bits1(&d->gb);                             // marker
         skip_bits(&d->gb, 2);                          // vop_coding_type
         skip_bits(&d->gb, 3);                          // intra_dc_vlc_thr
+        if (d->pict_type == PICT_S) {                  // the warping points again (ffmpeg: "untested")
+            int r = mp4_decode_sprite_trajectory(d);
+            if (r < 0) return r;
+        }
         if (d->pict_type != 1) skip_bits(&d->gb, 3);   // f_code (P/S/B)
         if (d->pict_type == 3) skip_bits(&d->gb, 3);   // b_code (B)
     }
+    return MP4_OK;
+}
+
+// -- data partitioning (mpeg4videodec.c mpeg4_decode_partition_a/_b,
+// ff_mpeg4_decode_partitions, mpeg4_decode_partitioned_mb; h263dec.c decode_slice) --
+
+enum { DP_MB_INTRA = 1, DP_MB_SKIP = 2, DP_MB_8X8 = 4, DP_MB_ACPRED = 8 };
+#define MP4_DC_MARKER     0x6B001   // 19 bits
+#define MP4_MOTION_MARKER 0x1F001   // 17 bits
+
+// Write one MV into the 2x2 motion_val entries of the current MB.
+static inline void mp4_set_mot_val4(Mp4Decoder* d, int mx, int my) {
+    int wrap = d->b8_stride, xy = d->block_index[0];
+    int16_t* m = d->mot_val;
+    m[xy*2] = (int16_t)mx;          m[xy*2+1] = (int16_t)my;
+    m[(xy+1)*2] = (int16_t)mx;      m[(xy+1)*2+1] = (int16_t)my;
+    m[(xy+wrap)*2] = (int16_t)mx;   m[(xy+wrap)*2+1] = (int16_t)my;
+    m[(xy+1+wrap)*2] = (int16_t)mx; m[(xy+1+wrap)*2+1] = (int16_t)my;
+}
+
+// First partition: I = mcbpc + dquant + the 6 DCs; P = not_coded + mcbpc + MVs.
+// Returns the number of MBs in the packet, or < 0.
+static inline int mp4_decode_partition_a(Mp4Decoder* d) {
+    GetBits* gb = &d->gb;
+    int mb_num = 0;
+    d->first_slice_line = 1;
+    for (; d->mb_y < d->mb_height; d->mb_y++) {
+        for (; d->mb_x < d->mb_width; d->mb_x++) {
+            const int xy = d->mb_x + d->mb_y * d->mb_stride;
+            int cbpc, dir = 0;
+            mb_num++;
+            mp4_init_block_index(d);
+            if (d->mb_x == d->resync_mb_x && d->mb_y == d->resync_mb_y + 1)
+                d->first_slice_line = 0;
+
+            if (d->pict_type == 1) {
+                do {
+                    if (show_bits(gb, 19) == MP4_DC_MARKER) return mb_num - 1;
+                    cbpc = get_vlc2(gb, g_intra_mcbpc.table, g_intra_mcbpc.bits);
+                    if (cbpc < 0) return MP4_ERR_DATA;
+                } while (cbpc == 8);
+                d->dp_cbp[xy] = (uint8_t)(cbpc & 3);
+                d->dp_mb_type[xy] = DP_MB_INTRA;
+                d->mb_intra = 1;
+                if (cbpc & 4)
+                    mp4_set_qscale(d, d->qscale + (int8_t)mp4_quant_tab[get_bits(gb, 2)]);
+                d->dp_qscale[xy] = (uint8_t)d->qscale;
+                for (int i = 0; i < 6; i++) {
+                    int dc_pred_dir;
+                    int dc = mp4_decode_dc(d, i, &dc_pred_dir);
+                    if (dc < 0) return MP4_ERR_DATA;
+                    dir <<= 1;
+                    if (dc_pred_dir) dir |= 1;
+                }
+                d->dp_pred_dir[xy] = (uint8_t)dir;
+            } else {                                   // P
+                int bits;
+                for (;;) {                             // try_again (stuffing)
+                    bits = (int)show_bits(gb, 17);
+                    if (bits == MP4_MOTION_MARKER) return mb_num - 1;
+                    skip_bits1(gb);
+                    if (bits & 0x10000) { cbpc = -1; break; }   // not_coded -> skip
+                    cbpc = get_vlc2(gb, g_inter_mcbpc.table, g_inter_mcbpc.bits);
+                    if (cbpc < 0) return MP4_ERR_DATA;
+                    if (cbpc != 20) break;
+                }
+                if (cbpc < 0) {                        // skip MB
+                    d->dp_mb_type[xy] = DP_MB_SKIP;
+                    if (d->pict_type == PICT_S) {      // GMC: the grid gets the average MV
+                        const int mx = mp4_get_amv(d, 0), my = mp4_get_amv(d, 1);
+                        mp4_set_mot_val4(d, mx, my);
+                    } else {
+                        mp4_set_mot_val4(d, 0, 0);
+                    }
+                    continue;
+                }
+                d->dp_cbp[xy] = (uint8_t)(cbpc & (8 + 3));   // 8 is dquant
+                d->mb_intra = (cbpc & 4) != 0;
+                if (d->mb_intra) {
+                    d->dp_mb_type[xy] = DP_MB_INTRA;
+                    mp4_set_mot_val4(d, 0, 0);
+                    continue;
+                }
+                d->mcsel = (d->pict_type == PICT_S && (cbpc & 16) == 0) ? (int)get_bits1(gb) : 0;
+                if ((cbpc & 16) == 0) {                // 16x16
+                    int mx, my;
+                    if (!d->mcsel) {
+                        int px, py; mp4_pred_motion(d, 0, &px, &py);
+                        mx = mp4_decode_motion(d, px, d->f_code); if (mx >= 0xffff) return MP4_ERR_DATA;
+                        my = mp4_decode_motion(d, py, d->f_code); if (my >= 0xffff) return MP4_ERR_DATA;
+                    } else {
+                        mx = mp4_get_amv(d, 0);
+                        my = mp4_get_amv(d, 1);
+                    }
+                    d->dp_mb_type[xy] = 0;
+                    mp4_set_mot_val4(d, mx, my);
+                } else {                               // 8x8
+                    d->dp_mb_type[xy] = DP_MB_8X8;
+                    for (int i = 0; i < 4; i++) {
+                        int px, py; int bxy = mp4_pred_motion(d, i, &px, &py);
+                        int mx = mp4_decode_motion(d, px, d->f_code); if (mx >= 0xffff) return MP4_ERR_DATA;
+                        int my = mp4_decode_motion(d, py, d->f_code); if (my >= 0xffff) return MP4_ERR_DATA;
+                        d->mot_val[bxy*2] = (int16_t)mx; d->mot_val[bxy*2+1] = (int16_t)my;
+                    }
+                }
+            }
+        }
+        d->mb_x = 0;
+    }
+    return mb_num;
+}
+
+// Second partition: I = ac_pred + cbpy; P = cbpy + dquant (+ ac_pred + DCs if intra).
+static inline int mp4_decode_partition_b(Mp4Decoder* d, int mb_count) {
+    GetBits* gb = &d->gb;
+    int mb_num = 0;
+    d->mb_x = d->resync_mb_x;
+    d->first_slice_line = 1;
+    for (d->mb_y = d->resync_mb_y; mb_num < mb_count; d->mb_y++) {
+        for (; mb_num < mb_count && d->mb_x < d->mb_width; d->mb_x++) {
+            const int xy = d->mb_x + d->mb_y * d->mb_stride;
+            mb_num++;
+            mp4_init_block_index(d);
+            if (d->mb_x == d->resync_mb_x && d->mb_y == d->resync_mb_y + 1)
+                d->first_slice_line = 0;
+
+            if (d->pict_type == 1) {
+                int ac_pred = (int)get_bits1(gb);
+                int cbpy = get_vlc2(gb, g_cbpy.table, g_cbpy.bits);
+                if (cbpy < 0) return MP4_ERR_DATA;
+                d->dp_cbp[xy] |= (uint8_t)(cbpy << 2);
+                if (ac_pred) d->dp_mb_type[xy] |= DP_MB_ACPRED;
+            } else if (d->dp_mb_type[xy] & DP_MB_INTRA) {
+                int dir = 0;
+                int ac_pred = (int)get_bits1(gb);
+                int cbpy = get_vlc2(gb, g_cbpy.table, g_cbpy.bits);
+                if (cbpy < 0) return MP4_ERR_DATA;
+                if (d->dp_cbp[xy] & 8)
+                    mp4_set_qscale(d, d->qscale + (int8_t)mp4_quant_tab[get_bits(gb, 2)]);
+                d->dp_qscale[xy] = (uint8_t)d->qscale;
+                for (int i = 0; i < 6; i++) {
+                    int dc_pred_dir;
+                    int dc = mp4_decode_dc(d, i, &dc_pred_dir);
+                    if (dc < 0) return MP4_ERR_DATA;
+                    dir <<= 1;
+                    if (dc_pred_dir) dir |= 1;
+                }
+                d->dp_cbp[xy] &= 3;                    // remove dquant
+                d->dp_cbp[xy] |= (uint8_t)(cbpy << 2);
+                if (ac_pred) d->dp_mb_type[xy] |= DP_MB_ACPRED;
+                d->dp_pred_dir[xy] = (uint8_t)dir;
+            } else if (d->dp_mb_type[xy] & DP_MB_SKIP) {
+                d->dp_qscale[xy] = (uint8_t)d->qscale;
+                d->dp_cbp[xy] = 0;
+            } else {
+                int cbpy = get_vlc2(gb, g_cbpy.table, g_cbpy.bits);
+                if (cbpy < 0) return MP4_ERR_DATA;
+                if (d->dp_cbp[xy] & 8)
+                    mp4_set_qscale(d, d->qscale + (int8_t)mp4_quant_tab[get_bits(gb, 2)]);
+                d->dp_qscale[xy] = (uint8_t)d->qscale;
+                d->dp_cbp[xy] &= 3;                    // remove dquant
+                d->dp_cbp[xy] |= (uint8_t)((cbpy ^ 0xf) << 2);
+            }
+        }
+        if (mb_num >= mb_count) return MP4_OK;
+        d->mb_x = 0;
+    }
+    return MP4_OK;
+}
+
+// Partitions A and B of one video packet. Returns the packet's MB count or < 0.
+static inline int mp4_decode_partitions(Mp4Decoder* d) {
+    GetBits* gb = &d->gb;
+    int mb_num = mp4_decode_partition_a(d);
+    if (mb_num <= 0) return MP4_ERR_DATA;
+    if (d->resync_mb_x + d->resync_mb_y * d->mb_width + mb_num > d->mb_width * d->mb_height)
+        return MP4_ERR_DATA;                           // slice below monitor
+    if (d->pict_type == 1) {
+        while (show_bits(gb, 9) == 1) skip_bits(gb, 9);
+        if (get_bits(gb, 19) != MP4_DC_MARKER) return MP4_ERR_DATA;
+    } else {
+        while (show_bits(gb, 10) == 1) skip_bits(gb, 10);
+        if (get_bits(gb, 17) != MP4_MOTION_MARKER) return MP4_ERR_DATA;
+    }
+    if (mp4_decode_partition_b(d, mb_num) < 0) return MP4_ERR_DATA;
+    return mb_num;
+}
+
+// Third partition: the texture of one MB (mpeg4_decode_partitioned_mb).
+static inline int mp4_decode_partitioned_mb(Mp4Decoder* d) {
+    const int xy = d->mb_x + d->mb_y * d->mb_stride;
+    const int mb_type = d->dp_mb_type[xy];
+    int cbp = d->dp_cbp[xy];
+    const int use_intra_dc_vlc = d->qscale < d->intra_dc_threshold;   // before the qscale switch (as ffmpeg)
+
+    if (d->dp_qscale[xy] != d->qscale) mp4_set_qscale(d, d->dp_qscale[xy]);
+
+    d->mv_type = 0;
+    d->mb_skipped = 0;
+    if (d->pict_type != PICT_I) {                      // P / S
+        for (int i = 0; i < 4; i++) {
+            d->mv[0][i][0] = d->mot_val[d->block_index[i] * 2];
+            d->mv[0][i][1] = d->mot_val[d->block_index[i] * 2 + 1];
+        }
+        d->mb_intra = (mb_type & DP_MB_INTRA) != 0;
+        // ffmpeg sets mcsel here only for a skipped MB; a coded MB keeps whatever
+        // partition A left behind (its own FIXME) -- transcribed as it is.
+        if (mb_type & DP_MB_SKIP) {
+            for (int i = 0; i < 6; i++) d->block_last_index[i] = -1;
+            if (d->pict_type == PICT_S) { d->mcsel = 1; d->mb_skipped = 0; }
+            else                        { d->mcsel = 0; d->mb_skipped = 1; }
+        } else if (d->mb_intra) {
+            d->ac_pred = (mb_type & DP_MB_ACPRED) != 0;
+        } else if (mb_type & DP_MB_8X8) {
+            d->mv_type = 1;
+        }
+    } else {                                           // I
+        d->mb_intra = 1;
+        d->ac_pred = (mb_type & DP_MB_ACPRED) != 0;
+    }
+
+    if (!(mb_type & DP_MB_SKIP)) {
+        memset(d->block, 0, sizeof(d->block));
+        for (int i = 0; i < 6; i++) {
+            if (mp4_decode_block(d, d->block[i], i, cbp & 32, d->mb_intra,
+                                 use_intra_dc_vlc, d->rvlc) < 0) return MP4_ERR_DATA;
+            cbp += cbp;
+        }
+    }
+    return MP4_OK;
+}
+
+// A data-partitioned I/P VOP: per video packet, partitions A+B, then C MB by MB.
+static inline int mp4_decode_picture_partitioned(Mp4Decoder* d) {
+    int mb_total = d->mb_width * d->mb_height;
+    for (;;) {
+        d->resync_mb_x = d->mb_x; d->resync_mb_y = d->mb_y;
+        d->first_slice_line = 1;
+        const int qscale = d->qscale;
+        int mb_count = mp4_decode_partitions(d);
+        if (mb_count < 0) return MP4_ERR_DATA;
+        // restore variables which were modified
+        d->first_slice_line = 1;
+        d->mb_x = d->resync_mb_x; d->mb_y = d->resync_mb_y;
+        mp4_set_qscale(d, qscale);
+
+        for (int k = 0; k < mb_count; k++) {
+            if (d->mb_x == d->resync_mb_x && d->mb_y == d->resync_mb_y + 1)
+                d->first_slice_line = 0;
+            mp4_init_block_index(d);
+            if (mp4_decode_partitioned_mb(d) < 0) return MP4_ERR_DATA;
+            if (d->pict_type != PICT_I) mp4_update_motion_val(d);
+            mp4_reconstruct_mb(d);
+            int mbi = d->mb_y * d->mb_stride + d->mb_x;
+            d->bwd_skip[mbi]  = (uint8_t)d->mb_skipped;
+            d->bwd_is8x8[mbi] = (uint8_t)(!d->mb_intra && d->mv_type == 1);
+            d->bwd_isfield[mbi] = 0;            // partitioned VOPs carry no field MVs
+            if (++d->mb_x >= d->mb_width) { d->mb_x = 0; d->mb_y++; }
+        }
+        if (d->mb_x + d->mb_y * d->mb_width >= mb_total) break;
+        // next video packet (ff_h263_resync + ff_mpeg4_clean_buffers)
+        if (mp4_consume_video_packet(d) < 0) return MP4_ERR_DATA;
+        mp4_clean_buffers(d);
+    }
+    memcpy(d->bwd_mot, d->mot_base, (size_t)d->grid_elems * 2 * sizeof(int16_t));
     return MP4_OK;
 }
 
@@ -1075,6 +2187,7 @@ static inline int mp4_decode_picture(Mp4Decoder* d) {
     d->mb_x = 0; d->mb_y = 0;
     d->resync_mb_x = 0; d->resync_mb_y = 0;
     d->first_slice_line = 1;
+    if (d->partitioned_frame) return mp4_decode_picture_partitioned(d);
 
     int is_b = (d->pict_type == 3);
     for (int decoded = 0; decoded < mb_num; decoded++) {
@@ -1085,12 +2198,14 @@ static inline int mp4_decode_picture(Mp4Decoder* d) {
         if (is_b) {
             mp4_reconstruct_mb_b(d);
         } else {
-            if (d->pict_type == 2) mp4_update_motion_val(d);
+            if (d->pict_type != PICT_I) mp4_update_motion_val(d);
             mp4_reconstruct_mb(d);
             // Capture per-MB metadata for the B-VOPs that reference this I/P backward.
             int mbi = d->mb_y * d->mb_stride + d->mb_x;
             d->bwd_skip[mbi]  = (uint8_t)d->mb_skipped;
             d->bwd_is8x8[mbi] = (uint8_t)(!d->mb_intra && d->mv_type == 1);
+            d->bwd_isfield[mbi] = (uint8_t)(!d->mb_intra && d->mv_type == 2);
+            d->dp_qscale[mbi] = (uint8_t)d->qscale;   // qscale_table (AC-pred rescale)
         }
 
         if (decoded + 1 < mb_num) {
@@ -1367,8 +2482,10 @@ static inline int h263_decode_picture_header(Mp4Decoder* d) {
     d->quarter_sample = 0;
     d->progressive_sequence = 1;
     d->interlaced_dct = 0;
+    d->top_field_first = 0;
     if (w != d->width || h != d->height) { d->width = w; d->height = h; }
     if (mp4_alloc(d) != MP4_OK) return MP4_ERR_DATA;
+    mp4_set_scans(d, 0);
     mp4_set_qscale(d, pquant);
     d->gob_index = (h <= 400) ? 1 : (h <= 800) ? 2 : 4; // H263_GOB_HEIGHT
 
@@ -1438,6 +2555,7 @@ static inline int mp4_decode_vol_header(Mp4Decoder* d) {
     skip_bits(gb, 1);                                  // random_accessible_vol
     int vo_type = get_bits(gb, 8);
     if (vo_type == 14 || vo_type == 15) return MP4_ERR_UNSUP;   // studio
+    d->vo_type = vo_type;
     int is_ol_id = get_bits1(gb);
     if (is_ol_id) { d->vo_ver_id = get_bits(gb, 4); skip_bits(gb, 3); }
     else            d->vo_ver_id = 1;
@@ -1445,6 +2563,7 @@ static inline int mp4_decode_vol_header(Mp4Decoder* d) {
     if (aspect == 15) skip_bits(gb, 16);               // par_width/height
 
     int vol_control = get_bits1(gb);
+    d->vol_control_parameters = vol_control;
     if (vol_control) {
         skip_bits(gb, 2);                              // chroma_format
         d->low_delay = get_bits1(gb);
@@ -1484,13 +2603,22 @@ static inline int mp4_decode_vol_header(Mp4Decoder* d) {
     if (h) d->height = h;
 
     d->progressive_sequence = get_bits1(gb) ^ 1;       // interlaced bit, inverted
-    if (!d->progressive_sequence) return MP4_ERR_UNSUP;
     d->interlaced_dct = 0;
+    d->t_frame = 0;
 
     skip_bits(gb, 1);                                  // obmc_disable
 
-    int sprite = (d->vo_ver_id == 1) ? get_bits1(gb) : get_bits(gb, 2);
-    if (sprite != 0) return MP4_ERR_UNSUP;             // STATIC/GMC
+    // sprite_enable. Static sprites stay refused: ffmpeg has no decoder for them
+    // either -- it logs "Static Sprites not supported" and decodes garbage.
+    d->vol_sprite_usage = (d->vo_ver_id == 1) ? (int)get_bits1(gb) : (int)get_bits(gb, 2);
+    if (d->vol_sprite_usage == SPRITE_GMC) {
+        d->num_sprite_warping_points = (int)get_bits(gb, 6);
+        if (d->num_sprite_warping_points > 3) d->num_sprite_warping_points = 0;   // as ffmpeg
+        d->sprite_warping_accuracy = (int)get_bits(gb, 2);
+        if (get_bits1(gb)) return MP4_ERR_UNSUP;       // sprite_brightness_change (ffmpeg: not supported)
+    } else if (d->vol_sprite_usage != SPRITE_NONE) {
+        return MP4_ERR_UNSUP;                          // STATIC (1) / reserved (3)
+    }
 
     int not_8bit = get_bits1(gb);
     if (not_8bit) {
@@ -1502,8 +2630,28 @@ static inline int mp4_decode_vol_header(Mp4Decoder* d) {
         d->quant_precision = 5;
     }
 
-    d->mpeg_quant = get_bits1(gb);
-    if (d->mpeg_quant) return MP4_ERR_UNSUP;           // M1: H.263 quant only
+    d->mpeg_quant = get_bits1(gb);                     // vol_quant_type
+    if (d->mpeg_quant) {
+        // mpeg4_load_default_matrices + the custom-matrix loads (decode_vol_header).
+        for (int i = 0; i < 64; i++) {
+            d->intra_matrix[i] = (uint16_t)ff_mpeg4_default_intra_matrix[i];
+            d->inter_matrix[i] = (uint16_t)ff_mpeg4_default_non_intra_matrix[i];
+        }
+        for (int m = 0; m < 2; m++) {                  // 0 = intra, 1 = non-intra
+            uint16_t* mat = m == 0 ? d->intra_matrix : d->inter_matrix;
+            if (get_bits1(gb)) {                       // load_*_quant_mat
+                int last = 0, i;
+                for (i = 0; i < 64; i++) {
+                    if (get_bits_left(gb) < 8) return MP4_ERR_DATA;
+                    int v = (int)get_bits(gb, 8);
+                    if (v == 0) break;
+                    last = v;
+                    mat[ff_zigzag_direct[i]] = (uint16_t)v;
+                }
+                for (; i < 64; i++) mat[ff_zigzag_direct[i]] = (uint16_t)last;  // replicate last
+            }
+        }
+    }
 
     d->quarter_sample = (d->vo_ver_id != 1) ? (int)get_bits1(gb) : 0;     // qpel (M3)
 
@@ -1515,8 +2663,8 @@ static inline int mp4_decode_vol_header(Mp4Decoder* d) {
     // if a stream actually inserts a resync marker mid-VOP we'd desync (revisit M2).
     skip_bits(gb, 1);
 
-    int data_part = get_bits1(gb);
-    if (data_part) { get_bits1(gb); return MP4_ERR_UNSUP; }  // data_partitioning (+rvlc)
+    d->data_partitioning = (int)get_bits1(gb);
+    d->rvlc = d->data_partitioning ? (int)get_bits1(gb) : 0;   // reversible_vlc
 
     if (d->vo_ver_id != 1) {
         if (get_bits1(gb)) return MP4_ERR_UNSUP;       // new_pred
@@ -1534,8 +2682,11 @@ static inline int mp4_decode_vop_header(Mp4Decoder* d) {
     GetBits* gb = &d->gb;
     if (!d->configured) return MP4_ERR_DATA;
 
+    d->mcsel = 0;
     d->pict_type = get_bits(gb, 2) + 1;                // 1=I,2=P,3=B,4=S
-    if (d->pict_type == 4) return MP4_ERR_UNSUP;       // S (GMC/sprite) gated
+    // S is decoded only as a GMC VOP (static sprites are refused at the VOL).
+    if (d->pict_type == PICT_S && d->vol_sprite_usage != SPRITE_GMC) return MP4_ERR_UNSUP;
+    d->partitioned_frame = d->data_partitioning && d->pict_type != 3;
 
     int time_incr = 0;
     while (get_bits1(gb) != 0) time_incr++;            // modulo_time_base (unary)
@@ -1553,6 +2704,18 @@ static inline int mp4_decode_vop_header(Mp4Decoder* d) {
     } else {                                           // B
         int time   = (d->last_time_base + time_incr) * d->time_increment_resolution + time_increment;
         d->pb_time = d->pp_time - (d->last_non_b_time - time);
+        // Field distances for field direct mode. Where ffmpeg finds them degenerate it
+        // sets 4 / 2 and, on an interlaced VOL, skips the B-VOP; we keep 4 / 2 and
+        // decode (same policy as the frame distances -- see the comment below).
+        if (d->t_frame == 0) d->t_frame = d->pb_time;
+        if (d->t_frame == 0) d->t_frame = 1;
+        const int prev = mp4_rounded_div(d->last_non_b_time - d->pp_time, d->t_frame);
+        d->pp_field_time = ((mp4_rounded_div(d->last_non_b_time, d->t_frame) - prev) * 2) & 0xFFFF;
+        d->pb_field_time = ((mp4_rounded_div(time, d->t_frame) - prev) * 2) & 0xFFFF;
+        if (d->pp_field_time <= d->pb_field_time || d->pb_field_time <= 1) {
+            d->pb_field_time = 2;
+            d->pp_field_time = 4;
+        }
         // ffmpeg returns FRAME_SKIPPED here on any of pp<=pb || pp<=pp-pb || pp<=0 (its
         // flush-on-seek model treats non-monotonic B timing as undecodable post-seek
         // garbage). Our readers instead decode B's from a keyframe walk, so the
@@ -1567,11 +2730,21 @@ static inline int mp4_decode_vop_header(Mp4Decoder* d) {
     int vop_coded = get_bits1(gb);
     if (!vop_coded) return MP4_SKIP;                   // NVOP — keep previous picture
 
-    // rounding: read for P (not I/B); shape RECT, not S/GMC.
-    d->no_rounding = (d->pict_type == 2) ? (int)get_bits1(gb) : 0;
+    // rounding: read for P and S(GMC), not I/B.
+    d->no_rounding = (d->pict_type == PICT_P || d->pict_type == PICT_S) ? (int)get_bits1(gb) : 0;
     // complexity-estimation trash skipped (cplx disabled, trash=0).
     d->intra_dc_threshold = ff_mpeg4_dc_threshold[get_bits(gb, 3)];
-    if (!d->progressive_sequence) { skip_bits(gb, 1); skip_bits(gb, 1); }  // not reached (gated)
+    int alternate_scan = 0;
+    if (!d->progressive_sequence) {
+        d->top_field_first = (int)get_bits1(gb);
+        alternate_scan     = (int)get_bits1(gb);
+    }
+    mp4_set_scans(d, alternate_scan);
+
+    if (d->pict_type == PICT_S) {                      // the warping points of this VOP
+        int r = mp4_decode_sprite_trajectory(d);
+        if (r < 0) return r;
+    }
 
     int vop_quant = get_bits(gb, d->quant_precision);
     if (vop_quant == 0) return MP4_ERR_DATA;
@@ -1586,6 +2759,128 @@ static inline int mp4_decode_vop_header(Mp4Decoder* d) {
         if (d->b_code == 0) return MP4_ERR_DATA;
     }
     return MP4_DECODE;
+}
+
+// The slice of sscanf that decode_user_data uses, so libc's scanf (30 KB of wasm)
+// stays out of the module: literal characters, white space (any run, also none),
+// %d, %c and %*[^b]. Returns the number of conversions stored, in order, into
+// out[] (%d) and *last (%c).
+static inline int mp4_sscanf(const char* s, const char* fmt, int** out, char* last) {
+    int n = 0;
+    for (; *fmt; fmt++) {
+        if (*fmt == ' ') {
+            while (*s == ' ' || (*s >= 9 && *s <= 13)) s++;
+        } else if (*fmt != '%') {
+            if (*s != *fmt) return n;
+            s++;
+        } else if (fmt[1] == 'd') {
+            fmt++;
+            while (*s == ' ' || (*s >= 9 && *s <= 13)) s++;
+            const int neg = *s == '-';
+            if (*s == '-' || *s == '+') s++;
+            if (*s < '0' || *s > '9') return n;
+            unsigned v = 0;
+            while (*s >= '0' && *s <= '9') v = v * 10 + (unsigned)(*s++ - '0');
+            *out[n++] = neg ? -(int)v : (int)v;
+        } else if (fmt[1] == 'c') {
+            fmt++;
+            if (!*s) return n;
+            *last = *s++;
+            n++;
+        } else {                                       // %*[^b]: one or more characters that are not 'b'
+            fmt += 5;
+            if (!*s || *s == 'b') return n;
+            while (*s && *s != 'b') s++;
+        }
+    }
+    return n;
+}
+
+// The user-data string names the encoder (decode_user_data): DivX version and
+// build, libavcodec build, Xvid build.
+static inline void mp4_decode_user_data(Mp4Decoder* d) {
+    GetBits* gb = &d->gb;
+    char buf[256];
+    int i;
+    int e;
+    int ver = 0, build = 0, ver2 = 0, ver3 = 0;
+    char last;
+    int* divx_out[2] = { &ver, &build };
+    int* build_out[1] = { &build };
+    int* ffmpeg_out[4] = { &ver, &ver2, &ver3, &build };
+
+    for (i = 0; i < 255 && get_bits_count(gb) < gb->size_in_bits; i++) {
+        if (show_bits(gb, 23) == 0)
+            break;
+        buf[i] = (char)get_bits(gb, 8);
+    }
+    buf[i] = 0;
+
+    /* divx detection */
+    e = mp4_sscanf(buf, "DivX%dBuild%d%c", divx_out, &last);
+    if (e < 2)
+        e = mp4_sscanf(buf, "DivX%db%d%c", divx_out, &last);
+    if (e >= 2) {
+        d->divx_version = ver;
+        d->divx_build   = build;
+    }
+
+    /* libavcodec detection */
+    e = mp4_sscanf(buf, "FFmpe%*[^b]b%d", build_out, &last) + 3;
+    if (e != 4)
+        e = mp4_sscanf(buf, "FFmpeg v%d.%d.%d / libavcodec build: %d", ffmpeg_out, &last);
+    if (e != 4) {
+        e = mp4_sscanf(buf, "Lavc%d.%d.%d", ffmpeg_out, &last) + 1;
+        if (e > 1)
+            build = ((ver & 0xFF) << 16) + ((ver2 & 0xFF) << 8) + (ver3 & 0xFF);
+    }
+    if (e != 4) {
+        if (strcmp(buf, "ffmpeg") == 0)
+            d->lavc_build = 4600;
+    }
+    if (e == 4)
+        d->lavc_build = build;
+
+    /* Xvid detection */
+    e = mp4_sscanf(buf, "XviD%d", build_out, &last);
+    if (e == 1)
+        d->xvid_build = build;
+}
+
+// ff_mpeg4_workaround_bugs, the part this decoder models: the encoder guessed
+// from the codec tag when no user data named it, then FF_BUG_XVID_ILACE and
+// FF_BUG_HPEL_CHROMA. (The DivX 5.00 build 413 sprite quirk tests the build
+// numbers directly.) ffmpeg's other automatic workarounds are not modeled.
+static inline void mp4_workaround_bugs(Mp4Decoder* d) {
+    if (d->xvid_build == -1 && d->divx_version == -1 && d->lavc_build == -1) {
+        if (d->codec_tag == MP4_TAG('X', 'V', 'I', 'D') ||
+            d->codec_tag == MP4_TAG('X', 'V', 'I', 'X') ||
+            d->codec_tag == MP4_TAG('R', 'M', 'P', '4') ||
+            d->codec_tag == MP4_TAG('Z', 'M', 'P', '4') ||
+            d->codec_tag == MP4_TAG('S', 'I', 'P', 'P'))
+            d->xvid_build = 0;
+    }
+
+    if (d->xvid_build == -1 && d->divx_version == -1 && d->lavc_build == -1)
+        if (d->codec_tag == MP4_TAG('D', 'I', 'V', 'X') && d->vo_type == 0 &&
+            d->vol_control_parameters == 0)
+            d->divx_version = 400;  // divx 4
+
+    if (d->xvid_build >= 0 && d->divx_version >= 0) {
+        d->divx_version =
+        d->divx_build   = -1;
+    }
+
+    if (d->codec_tag == MP4_TAG('X', 'V', 'I', 'X'))
+        d->workaround_bugs |= MP4_BUG_XVID_ILACE;
+
+    if (d->divx_version >= 0)
+        d->workaround_bugs |= MP4_BUG_HPEL_CHROMA;
+}
+
+// A fresh decoder: no encoder identified yet (ffmpeg decode_init).
+static inline void mp4_init_decoder(Mp4Decoder* d) {
+    d->divx_version = d->divx_build = d->xvid_build = d->lavc_build = -1;
 }
 
 // Top-level: scan start codes, parse headers, decode one I-VOP. Returns MP4_OK
@@ -1622,11 +2917,7 @@ static inline int mp4_decode_one(Mp4Decoder* d, const uint8_t* buf, int len) {
             // SIMPLE_STUDIO profile gate handled at VOL (vo_type 14/15).
             align_get_bits(gb); startcode = 0xFF; continue;
         } else if (low == SC_USERDATA) {
-            // consume up to 255 bytes until a start-code prefix appears
-            for (int i = 0; i < 255 && get_bits_count(gb) < gb->size_in_bits; i++) {
-                if (show_bits(gb, 23) == 0) break;
-                get_bits(gb, 8);
-            }
+            mp4_decode_user_data(d);                    // up to 255 bytes, to the next start code
             align_get_bits(gb); startcode = 0xFF; continue;
         } else if (low == SC_GOP) {
             int hours = (int)get_bits(gb, 5), minutes = (int)get_bits(gb, 6);
@@ -1658,6 +2949,7 @@ static inline int mp4_decode_one(Mp4Decoder* d, const uint8_t* buf, int len) {
 
     int r = mp4_decode_vop_header(d);
     if (r != MP4_DECODE) return r;         // MP4_SKIP (NVOP), gate, or error — propagate
+    mp4_workaround_bugs(d);
 
     if (d->pict_type == 3) {
         // B-VOP: forward ref = refY/U/V (last I/P), backward ref = y/u/v (next I/P).
@@ -1687,6 +2979,8 @@ static inline void mp4_free(Mp4Decoder* d) {
     free(d->bY); free(d->bU); free(d->bV);
     free(d->dc_base); free(d->ac_base); free(d->mot_base);
     free(d->bwd_mot); free(d->bwd_skip); free(d->bwd_is8x8);
+    free(d->bwd_isfield); free(d->bwd_field_select); free(d->p_field_mv);
+    free(d->dp_mb_type); free(d->dp_cbp); free(d->dp_qscale); free(d->dp_pred_dir);
 }
 
 } // namespace mp4

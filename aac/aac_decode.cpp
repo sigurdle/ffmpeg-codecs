@@ -112,7 +112,7 @@ static const int ff_mpeg4audio_sample_rates[16] = {
 };
 static const uint8_t ff_mpeg4audio_channels[15] = { 0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 24, 8 };
 
-// What aac_decode_frame answers. The counts cover one frame; they let a conformance run prove it
+// What aac_decode_frame returns. The counts cover one frame; they let a conformance run prove it
 // exercised a tool, which is otherwise easy to leave silently untested.
 enum {
 	AAC_INFO_SAMPLE_RATE, AAC_INFO_CHANNELS, AAC_INFO_SAMPLES, AAC_INFO_PS_PRESENT,
@@ -122,7 +122,7 @@ enum {
 
 ///////////////////////////////////////////////////////////////////////////////
 // Bit reader. Top-aligned, MSB first; the caller's buffer holds AAC_INPUT_PADDING zero bytes past
-// the end, and the index clamps there, so an overread answers zeros, as FFmpeg's checked reader.
+// the end, and the index clamps there, so an overread returns zeros, as FFmpeg's checked reader.
 
 struct GetBitContext {
 	const uint8_t* buffer;

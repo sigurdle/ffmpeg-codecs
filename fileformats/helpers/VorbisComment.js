@@ -7,7 +7,7 @@ import * as io from "@sigurd/core/io.js";
  * Follows FFmpeg's ff_vorbis_comment (libavformat/oggparsevorbis.c) with ff_vorbiscomment_metadata_conv (vorbiscomment.c):
  *   - Names match in any case. A comment without "=", or with an empty name or value, is left out.
  *   - A name given twice joins its values with ";".
- *   - DESCRIPTION is FFmpeg's "comment", beside COMMENT itself, and the one that came first in the block answers a look-up of
+ *   - DESCRIPTION is FFmpeg's "comment", beside COMMENT itself, and the one that came first in the block returns a look-up of
  *     "comment". OBSERVED in ffprobe on both orders.
  *   - A count too large for what is left ends the read, and what came before stands.
  * Departures: METADATA_BLOCK_PICTURE is not read and FFmpeg reads it as cover art; CHAPTERnnn comments are not read as

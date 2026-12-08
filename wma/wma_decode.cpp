@@ -81,7 +81,7 @@
 
 ///////////////////////////////////////////////////////////////////////////////
 // Bit reader. Top-aligned, MSB first; every buffer read holds padding zero bytes past the end, and
-// the index clamps there, so an overread answers zeros, as FFmpeg's checked reader.
+// the index clamps there, so an overread returns zeros, as FFmpeg's checked reader.
 
 struct GetBitContext {
 	const uint8_t* buffer;

@@ -52,7 +52,7 @@ OBJ="$HERE_W/mpeg4_decode.o"
 echo "compiling mpeg4 ($OPT)..."
 emcc $OPT -msimd128 -fwrapv -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti -c "$SRC" -o "$OBJ"
 
-EXPORTS=_mp4v_open,_mp4v_close,_mp4v_reset,_mp4v_decode_frame,_mp4v_y_ptr,_mp4v_u_ptr,_mp4v_v_ptr,_mp4v_set_simd,_mp4v_test_idct,_mp4v_test_idct_simd,_mp4v_ref_idct,_mp4v_test_qpel,_mp4v_test_getbits,_mp4v_test_vlc,_mp4v_test_rlvlc,_malloc,_free
+EXPORTS=_mp4v_open,_mp4v_close,_mp4v_reset,_mp4v_decode_frame,_mp4v_y_ptr,_mp4v_u_ptr,_mp4v_v_ptr,_mp4v_set_simd,_mp4v_set_codec_tag,_mp4v_test_idct,_mp4v_test_idct_simd,_mp4v_ref_idct,_mp4v_test_qpel,_mp4v_test_getbits,_mp4v_test_vlc,_mp4v_test_rlvlc,_malloc,_free
 
 LINK_COMMON=( $LINK_OPT -Wl,--gc-sections -sMALLOC=emmalloc -sFILESYSTEM=0
               -sALLOW_MEMORY_GROWTH=1

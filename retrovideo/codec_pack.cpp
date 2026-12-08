@@ -24,7 +24,7 @@
 	  int    rv_decode_frame(RvCtx*, const uint8_t* data, int len, int32_t info[8])
 	           info = { codedWidth, codedHeight, format, bytesPerPixel, hasAlpha,
 	                    ok, reserved, reserved }; returns 1/0
-	  int    rv_set_extradata(RvCtx*, data, len)       HuffYUV: answers what its frames hold
+	  int    rv_set_extradata(RvCtx*, data, len)       HuffYUV: returns what its frames hold
 	  uint8_t* rv_plane_ptr(RvCtx*, int idx)           idx 0 = Y / packed RGB / index
 	                                                   idx 1,2 = Cb,Cr (YCbCr codecs)
 	  void   rv_set_simd(int on)                       runtime SIMD toggle (Indeo only)
@@ -1872,7 +1872,7 @@ int rv_decode_frame(RvCtx* s, const uint8_t* data, int len, int32_t* info) {
 	return ok;
 }
 
-// HuffYUV's stream parameters and Huffman tables. Answers what its frames hold (hfyu::OUT_*),
+// HuffYUV's stream parameters and Huffman tables. Returns what its frames hold (hfyu::OUT_*),
 // negative when the stream cannot be decoded.
 int rv_set_extradata(RvCtx* s, const uint8_t* data, int len) {
 	if (!s || s->codecId != RV_HFYU) return AVERROR_INVALIDDATA;

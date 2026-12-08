@@ -13,11 +13,18 @@
     Conformance oracle is the ffmpeg CLI (NOT ffmpeg-derived JS): decoded planes are
     bit-compared against `ffmpeg -i sample -f rawvideo -pix_fmt yuv420p`.
 
-    STATUS: M1–M3 — rectangular progressive non-scalable decode is live
+    STATUS: M1-M5 -- rectangular non-scalable decode is live
     (plugins/mpeg4/mp4_decode.h): I-VOP intra, P-VOP inter (half-pel MC, 1MV/4MV),
-    and quarter-pel (qpel) luma MC (mp4_qpel.h). B-VOP, interlaced, sprite/GMC,
-    data-partition, mpeg-quant, studio and H.263 short-header are gated to a clean
-    UNSUPPORTED return and land in later milestones (M4 = B-VOP, M5 = H.263).
+    quarter-pel (qpel) luma MC (mp4_qpel.h), B-VOP (M4) and baseline H.263 short
+    header (M5), MPEG quantization (default + custom matrices), data partitioning
+    and RVLC (#2485 step 1), interlace (field DCT, field MVs in P and B VOPs,
+    alternate scan) and the AC-prediction rescale across a quantizer change
+    (#2485 step 2), global motion compensation (S(GMC)-VOPs, 0-3 warping points)
+    and the encoder-bug workarounds FF_BUG_XVID_ILACE / FF_BUG_HPEL_CHROMA / the
+    DivX 5.00 build 413 sprite quirk (#2485 step 3). Arbitrary shape, static
+    sprites (ffmpeg has no decoder for them either), sprite brightness change,
+    NEWPRED, reduced resolution, scalability, non-8-bit, studio and the H.263
+    annexes are gated to a clean UNSUPPORTED return.
 
     -fwrapv is REQUIRED (simple_idct8, dequant, get_xbits sign arithmetic).
 */
@@ -48,7 +55,16 @@ extern "C" {
 
 KEEP int mp4v_open() {
     mp4::Mp4Decoder* d = (mp4::Mp4Decoder*)calloc(1, sizeof(mp4::Mp4Decoder));
+    if (d) mp4::mp4_init_decoder(d);
     return (int)(intptr_t)d;
+}
+
+// The container's codec FourCC, little-endian ("XVID" = 0x44495658), 0 for none.
+// ffmpeg's bug workarounds read it: XVIX turns on FF_BUG_XVID_ILACE, and it names
+// the encoder when the stream carries no user-data string.
+KEEP void mp4v_set_codec_tag(int handle, unsigned tag) {
+    mp4::Mp4Decoder* d = (mp4::Mp4Decoder*)(intptr_t)handle;
+    if (d) d->codec_tag = tag;
 }
 
 KEEP void mp4v_close(int handle) {

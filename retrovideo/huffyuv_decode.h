@@ -5,7 +5,7 @@
 
 	Every frame is whole. Versions 0 and 1 use the classic tables, 2 and 3 (FFV Huffman's
 	planar streams) read theirs from the extradata, and with the context flag each frame
-	carries its own. Output: rv_set_extradata answers what comes out, and each decode
+	carries its own. Output: rv_set_extradata returns what comes out, and each decode
 	fills RvCtx.frame with A,R,G,B or with Y then interleaved Cb,Cr.
 
 	Left out: more than 8 bits, 4:4:4, 4:1:1, 4:4:0 and YCbCr with alpha (FFV Huffman only,
@@ -23,7 +23,7 @@ enum { LEFT = 0, PLANE = 1, MEDIAN = 2 };
 enum { B = 0, G = 1, R = 2, A = 3 };   // AV_PIX_FMT_RGB32 on a little-endian host
 enum { VLC_BITS = 12 };
 
-// What rv_set_extradata answers: 0, 1, 3 are the Bitmap's chromaFormat.
+// What rv_set_extradata returns: 0, 1, 3 are the Bitmap's chromaFormat.
 enum { OUT_YCBCR420 = 0, OUT_YCBCR422 = 1, OUT_YCBCR410 = 3, OUT_RGB = 4, OUT_RGBA = 5 };
 
 // A prefix code: codes up to VLC_BITS long by lookup, the few longer ones by search.
