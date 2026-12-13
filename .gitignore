@@ -14,3 +14,6 @@
 
 # ...and the JS ports outside the plugins tree, which ship as source.
 !fileformats/helpers/**/*.js
+
+# ...and the JS decoders in the plugins tree that port FFmpeg, which ship as source.
+!fileformats/plugins/vdec_ScreenVideo2.js

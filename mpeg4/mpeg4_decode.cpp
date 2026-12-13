@@ -9,7 +9,7 @@
     machinery, h263data.c + mpeg4data.h). FFmpeg is LGPL-2.1+; this module is an
     LGPL-derived work in its OWN wasm binary, separate from the project's
     hand-authored MPEG-1/2 + Sorenson kernels. See memory: codec-authorship-
-    provenance, divx-mjpeg-port-plan; full blueprint in tmp/mpeg4_port_blueprint.md.
+    provenance, divx-mjpeg-port-plan; full blueprint in research/loose/mpeg4_port_blueprint.md.
     Conformance oracle is the ffmpeg CLI (NOT ffmpeg-derived JS): decoded planes are
     bit-compared against `ffmpeg -i sample -f rawvideo -pix_fmt yuv420p`.
 

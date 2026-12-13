@@ -12,8 +12,9 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import {referenceDir} from "../../../tools/dataRoot.mjs";
 
-const SRC = process.argv[2] || 'd:/dev/monorepo/tmp/ffmpeg_src/libavcodec';
+const SRC = process.argv[2] || referenceDir("ffmpeg_src/libavcodec");
 const read = f => fs.readFileSync(path.join(SRC, f), 'utf8');
 
 // [source file, symbol, declaration to emit]
