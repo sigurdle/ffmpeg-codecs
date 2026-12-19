@@ -11,12 +11,19 @@
 //
 // Only the reachable-for-SVQ3 subset is emitted: pred4x4[12], pred16x16[7],
 // pred8x8[7] (chroma, 4:2:0 / chroma_format_idc<=1). The 8x8l predictors and the
-// non-SVQ3 codec overrides (rv40/vp8) are omitted as unreachable.
+// vp8 overrides are omitted as unreachable.
+//
+// plugins/rv34 includes this file too, with H264PRED_RV40 defined: that adds the
+// AV_CODEC_ID_RV40 overrides of ff_h264_pred_init (h264pred.c) and their tables
+// (rv40_pred4x4[15], rv40_pred16x16[7], rv40_pred8x8[7], rv40_pred_init). Without
+// the define nothing here changes for SVQ3.
 
 // ─── mode enums (from h264pred.h) ──────────────────────────────────────────────
 enum { VERT_PRED=0, HOR_PRED, DC_PRED, DIAG_DOWN_LEFT_PRED, DIAG_DOWN_RIGHT_PRED,
        VERT_RIGHT_PRED, HOR_DOWN_PRED, VERT_LEFT_PRED, HOR_UP_PRED,
-       LEFT_DC_PRED, TOP_DC_PRED, DC_128_PRED };
+       LEFT_DC_PRED, TOP_DC_PRED, DC_128_PRED,
+       // RV40 specific
+       DIAG_DOWN_LEFT_PRED_RV40_NODOWN, HOR_UP_PRED_RV40_NODOWN, VERT_LEFT_PRED_RV40_NODOWN };
 enum { DC_PRED8x8=0, HOR_PRED8x8, VERT_PRED8x8, PLANE_PRED8x8,
        LEFT_DC_PRED8x8, TOP_DC_PRED8x8, DC_128_PRED8x8,
        ALZHEIMER_DC_L0T_PRED8x8, ALZHEIMER_DC_0LT_PRED8x8,
@@ -391,12 +398,10 @@ static void svq3_pred16x16_128_dc_c(uint8_t *_src, ptrdiff_t stride)
     PREDICT_16x16_DC(((1<<7)+0) * 0x01010101u);
 }
 
-// SVQ3 override of PLANE_PRED8x8 (h264pred.c: pred16x16_plane_svq3_c ==
-//   pred16x16_plane_compat_8_c(src, stride, /*svq3=*/1, /*rv40=*/0))
-static void svq3_pred16x16_plane_svq3_c(uint8_t *_src, ptrdiff_t _stride)
+// h264pred_template.c: pred16x16_plane_compat_8_c (the svq3 and rv40 variants of PLANE_PRED8x8)
+static inline __attribute__((always_inline)) void svq3_pred16x16_plane_compat_c(uint8_t *_src, ptrdiff_t _stride,
+                                                                               const int svq3, const int rv40)
 {
-  const int svq3 = 1;
-  const int rv40 = 0;
   int i, j, k;
   int a;
   uint8_t *src = _src;
@@ -591,6 +596,222 @@ static void svq3_pred8x8_plane_c(uint8_t *_src, ptrdiff_t _stride)
   }
 }
 
+// SVQ3 override of PLANE_PRED8x8 (h264pred.c: pred16x16_plane_svq3_c)
+static void svq3_pred16x16_plane_svq3_c(uint8_t *src, ptrdiff_t stride)
+{
+    svq3_pred16x16_plane_compat_c(src, stride, 1, 0);
+}
+
+#ifdef H264PRED_RV40
+// The AV_CODEC_ID_RV40 overrides (h264pred.c), for plugins/rv34.
+static void rv40_pred4x4_down_left_c(uint8_t *src, const uint8_t *topright,
+                                     ptrdiff_t stride)
+{
+    LOAD_TOP_EDGE
+    LOAD_TOP_RIGHT_EDGE
+    LOAD_LEFT_EDGE
+    LOAD_DOWN_LEFT_EDGE
+
+    src[0+0*stride]=(t0 + t2 + 2*t1 + 2 + l0 + l2 + 2*l1 + 2)>>3;
+    src[1+0*stride]=
+    src[0+1*stride]=(t1 + t3 + 2*t2 + 2 + l1 + l3 + 2*l2 + 2)>>3;
+    src[2+0*stride]=
+    src[1+1*stride]=
+    src[0+2*stride]=(t2 + t4 + 2*t3 + 2 + l2 + l4 + 2*l3 + 2)>>3;
+    src[3+0*stride]=
+    src[2+1*stride]=
+    src[1+2*stride]=
+    src[0+3*stride]=(t3 + t5 + 2*t4 + 2 + l3 + l5 + 2*l4 + 2)>>3;
+    src[3+1*stride]=
+    src[2+2*stride]=
+    src[1+3*stride]=(t4 + t6 + 2*t5 + 2 + l4 + l6 + 2*l5 + 2)>>3;
+    src[3+2*stride]=
+    src[2+3*stride]=(t5 + t7 + 2*t6 + 2 + l5 + l7 + 2*l6 + 2)>>3;
+    src[3+3*stride]=(t6 + t7 + 1 + l6 + l7 + 1)>>2;
+}
+
+static void rv40_pred4x4_down_left_nodown_c(uint8_t *src,
+                                            const uint8_t *topright,
+                                            ptrdiff_t stride)
+{
+    LOAD_TOP_EDGE
+    LOAD_TOP_RIGHT_EDGE
+    LOAD_LEFT_EDGE
+
+    src[0+0*stride]=(t0 + t2 + 2*t1 + 2 + l0 + l2 + 2*l1 + 2)>>3;
+    src[1+0*stride]=
+    src[0+1*stride]=(t1 + t3 + 2*t2 + 2 + l1 + l3 + 2*l2 + 2)>>3;
+    src[2+0*stride]=
+    src[1+1*stride]=
+    src[0+2*stride]=(t2 + t4 + 2*t3 + 2 + l2 + 3*l3 + 2)>>3;
+    src[3+0*stride]=
+    src[2+1*stride]=
+    src[1+2*stride]=
+    src[0+3*stride]=(t3 + t5 + 2*t4 + 2 + l3*4 + 2)>>3;
+    src[3+1*stride]=
+    src[2+2*stride]=
+    src[1+3*stride]=(t4 + t6 + 2*t5 + 2 + l3*4 + 2)>>3;
+    src[3+2*stride]=
+    src[2+3*stride]=(t5 + t7 + 2*t6 + 2 + l3*4 + 2)>>3;
+    src[3+3*stride]=(t6 + t7 + 1 + 2*l3 + 1)>>2;
+}
+
+static void rv40_pred4x4_vertical_left(uint8_t *src, const uint8_t *topright,
+                                       ptrdiff_t stride,
+                                       const int l0, const int l1, const int l2,
+                                       const int l3, const int l4)
+{
+    LOAD_TOP_EDGE
+    LOAD_TOP_RIGHT_EDGE
+
+    src[0+0*stride]=(2*t0 + 2*t1 + l1 + 2*l2 + l3 + 4)>>3;
+    src[1+0*stride]=
+    src[0+2*stride]=(t1 + t2 + 1)>>1;
+    src[2+0*stride]=
+    src[1+2*stride]=(t2 + t3 + 1)>>1;
+    src[3+0*stride]=
+    src[2+2*stride]=(t3 + t4+ 1)>>1;
+    src[3+2*stride]=(t4 + t5+ 1)>>1;
+    src[0+1*stride]=(t0 + 2*t1 + t2 + l2 + 2*l3 + l4 + 4)>>3;
+    src[1+1*stride]=
+    src[0+3*stride]=(t1 + 2*t2 + t3 + 2)>>2;
+    src[2+1*stride]=
+    src[1+3*stride]=(t2 + 2*t3 + t4 + 2)>>2;
+    src[3+1*stride]=
+    src[2+3*stride]=(t3 + 2*t4 + t5 + 2)>>2;
+    src[3+3*stride]=(t4 + 2*t5 + t6 + 2)>>2;
+}
+
+static void rv40_pred4x4_vertical_left_c(uint8_t *src, const uint8_t *topright,
+                                         ptrdiff_t stride)
+{
+    LOAD_LEFT_EDGE
+    LOAD_DOWN_LEFT_EDGE
+
+    rv40_pred4x4_vertical_left(src, topright, stride, l0, l1, l2, l3, l4);
+}
+
+static void rv40_pred4x4_vertical_left_nodown_c(uint8_t *src,
+                                                const uint8_t *topright,
+                                                ptrdiff_t stride)
+{
+    LOAD_LEFT_EDGE
+
+    rv40_pred4x4_vertical_left(src, topright, stride, l0, l1, l2, l3, l3);
+}
+
+static void rv40_pred4x4_horizontal_up_c(uint8_t *src, const uint8_t *topright,
+                                         ptrdiff_t stride)
+{
+    LOAD_LEFT_EDGE
+    LOAD_DOWN_LEFT_EDGE
+    LOAD_TOP_EDGE
+    LOAD_TOP_RIGHT_EDGE
+
+    src[0+0*stride]=(t1 + 2*t2 + t3 + 2*l0 + 2*l1 + 4)>>3;
+    src[1+0*stride]=(t2 + 2*t3 + t4 + l0 + 2*l1 + l2 + 4)>>3;
+    src[2+0*stride]=
+    src[0+1*stride]=(t3 + 2*t4 + t5 + 2*l1 + 2*l2 + 4)>>3;
+    src[3+0*stride]=
+    src[1+1*stride]=(t4 + 2*t5 + t6 + l1 + 2*l2 + l3 + 4)>>3;
+    src[2+1*stride]=
+    src[0+2*stride]=(t5 + 2*t6 + t7 + 2*l2 + 2*l3 + 4)>>3;
+    src[3+1*stride]=
+    src[1+2*stride]=(t6 + 3*t7 + l2 + 3*l3 + 4)>>3;
+    src[3+2*stride]=
+    src[1+3*stride]=(l3 + 2*l4 + l5 + 2)>>2;
+    src[0+3*stride]=
+    src[2+2*stride]=(t6 + t7 + l3 + l4 + 2)>>2;
+    src[2+3*stride]=(l4 + l5 + 1)>>1;
+    src[3+3*stride]=(l4 + 2*l5 + l6 + 2)>>2;
+}
+
+static void rv40_pred4x4_horizontal_up_nodown_c(uint8_t *src,
+                                                const uint8_t *topright,
+                                                ptrdiff_t stride)
+{
+    LOAD_LEFT_EDGE
+    LOAD_TOP_EDGE
+    LOAD_TOP_RIGHT_EDGE
+
+    src[0+0*stride]=(t1 + 2*t2 + t3 + 2*l0 + 2*l1 + 4)>>3;
+    src[1+0*stride]=(t2 + 2*t3 + t4 + l0 + 2*l1 + l2 + 4)>>3;
+    src[2+0*stride]=
+    src[0+1*stride]=(t3 + 2*t4 + t5 + 2*l1 + 2*l2 + 4)>>3;
+    src[3+0*stride]=
+    src[1+1*stride]=(t4 + 2*t5 + t6 + l1 + 2*l2 + l3 + 4)>>3;
+    src[2+1*stride]=
+    src[0+2*stride]=(t5 + 2*t6 + t7 + 2*l2 + 2*l3 + 4)>>3;
+    src[3+1*stride]=
+    src[1+2*stride]=(t6 + 3*t7 + l2 + 3*l3 + 4)>>3;
+    src[3+2*stride]=
+    src[1+3*stride]=l3;
+    src[0+3*stride]=
+    src[2+2*stride]=(t6 + t7 + 2*l3 + 2)>>2;
+    src[2+3*stride]=
+    src[3+3*stride]=l3;
+}
+
+static void rv40_pred16x16_plane_c(uint8_t *src, ptrdiff_t stride)
+{
+    svq3_pred16x16_plane_compat_c(src, stride, 0, 1);
+}
+
+static void rv40_pred8x8_left_dc_c(uint8_t *src, ptrdiff_t stride)
+{
+    int i;
+    unsigned dc0;
+
+    dc0=0;
+    for(i=0;i<8; i++)
+        dc0+= src[-1+i*stride];
+    dc0= 0x01010101*((dc0 + 4)>>3);
+
+    for(i=0; i<8; i++){
+        ((uint32_t*)(src+i*stride))[0]=
+        ((uint32_t*)(src+i*stride))[1]= dc0;
+    }
+}
+
+static void rv40_pred8x8_top_dc_c(uint8_t *src, ptrdiff_t stride)
+{
+    int i;
+    unsigned dc0;
+
+    dc0=0;
+    for(i=0;i<8; i++)
+        dc0+= src[i-stride];
+    dc0= 0x01010101*((dc0 + 4)>>3);
+
+    for(i=0; i<8; i++){
+        ((uint32_t*)(src+i*stride))[0]=
+        ((uint32_t*)(src+i*stride))[1]= dc0;
+    }
+}
+
+static void rv40_pred8x8_dc_c(uint8_t *src, ptrdiff_t stride)
+{
+    int i;
+    unsigned dc0 = 0;
+
+    for(i=0;i<4; i++){
+        dc0+= src[-1+i*stride] + src[i-stride];
+        dc0+= src[4+i-stride];
+        dc0+= src[-1+(i+4)*stride];
+    }
+    dc0= 0x01010101*((dc0 + 8)>>4);
+
+    for(i=0; i<4; i++){
+        ((uint32_t*)(src+i*stride))[0]= dc0;
+        ((uint32_t*)(src+i*stride))[1]= dc0;
+    }
+    for(i=4; i<8; i++){
+        ((uint32_t*)(src+i*stride))[0]= dc0;
+        ((uint32_t*)(src+i*stride))[1]= dc0;
+    }
+}
+#endif // H264PRED_RV40
+
 #undef PREDICT_16x16_DC
 #undef LOAD_TOP_RIGHT_EDGE
 #undef LOAD_DOWN_LEFT_EDGE
@@ -638,6 +859,49 @@ static void svq3_pred_init(void)
     svq3_pred16x16[DC_128_PRED8x8 ] = svq3_pred16x16_128_dc_c;
 }
 
+#ifdef H264PRED_RV40
+// ff_h264_pred_init(h, AV_CODEC_ID_RV40, 8, 1): rv34.c uses it for RV30 and RV40 alike.
+static pred4x4_fn rv40_pred4x4[15];
+static pred16_fn  rv40_pred16x16[7];
+static pred16_fn  rv40_pred8x8[7];
+
+static void rv40_pred_init(void)
+{
+    rv40_pred4x4[VERT_PRED           ] = svq3_pred4x4_vertical_c;
+    rv40_pred4x4[HOR_PRED            ] = svq3_pred4x4_horizontal_c;
+    rv40_pred4x4[DC_PRED             ] = svq3_pred4x4_dc_c;
+    rv40_pred4x4[DIAG_DOWN_LEFT_PRED ] = rv40_pred4x4_down_left_c;
+    rv40_pred4x4[DIAG_DOWN_RIGHT_PRED] = svq3_pred4x4_down_right_c;
+    rv40_pred4x4[VERT_RIGHT_PRED     ] = svq3_pred4x4_vertical_right_c;
+    rv40_pred4x4[HOR_DOWN_PRED       ] = svq3_pred4x4_horizontal_down_c;
+    rv40_pred4x4[VERT_LEFT_PRED      ] = rv40_pred4x4_vertical_left_c;
+    rv40_pred4x4[HOR_UP_PRED         ] = rv40_pred4x4_horizontal_up_c;
+    rv40_pred4x4[LEFT_DC_PRED        ] = svq3_pred4x4_left_dc_c;
+    rv40_pred4x4[TOP_DC_PRED         ] = svq3_pred4x4_top_dc_c;
+    rv40_pred4x4[DC_128_PRED         ] = svq3_pred4x4_128_dc_c;
+    rv40_pred4x4[DIAG_DOWN_LEFT_PRED_RV40_NODOWN] = rv40_pred4x4_down_left_nodown_c;
+    rv40_pred4x4[HOR_UP_PRED_RV40_NODOWN        ] = rv40_pred4x4_horizontal_up_nodown_c;
+    rv40_pred4x4[VERT_LEFT_PRED_RV40_NODOWN     ] = rv40_pred4x4_vertical_left_nodown_c;
+
+    rv40_pred8x8[DC_PRED8x8     ] = rv40_pred8x8_dc_c;
+    rv40_pred8x8[HOR_PRED8x8    ] = svq3_pred8x8_horizontal_c;
+    rv40_pred8x8[VERT_PRED8x8   ] = svq3_pred8x8_vertical_c;
+    rv40_pred8x8[PLANE_PRED8x8  ] = svq3_pred8x8_plane_c;
+    rv40_pred8x8[LEFT_DC_PRED8x8] = rv40_pred8x8_left_dc_c;
+    rv40_pred8x8[TOP_DC_PRED8x8 ] = rv40_pred8x8_top_dc_c;
+    rv40_pred8x8[DC_128_PRED8x8 ] = svq3_pred8x8_128_dc_c;
+
+    rv40_pred16x16[DC_PRED8x8     ] = svq3_pred16x16_dc_c;
+    rv40_pred16x16[VERT_PRED8x8   ] = svq3_pred16x16_vertical_c;
+    rv40_pred16x16[HOR_PRED8x8    ] = svq3_pred16x16_horizontal_c;
+    rv40_pred16x16[PLANE_PRED8x8  ] = rv40_pred16x16_plane_c;
+    rv40_pred16x16[LEFT_DC_PRED8x8] = svq3_pred16x16_left_dc_c;
+    rv40_pred16x16[TOP_DC_PRED8x8 ] = svq3_pred16x16_top_dc_c;
+    rv40_pred16x16[DC_128_PRED8x8 ] = svq3_pred16x16_128_dc_c;
+}
+#endif // H264PRED_RV40
+
+#ifndef H264PRED_RV40   // rv34.c has its own availability checks (and no scan8)
 // ─── check_intra helpers (h264_parse.c; logctx dropped, args reordered per contract) ──
 static int ff_h264_check_intra_pred_mode(int top_samples_available,
                                          int left_samples_available,
@@ -716,3 +980,4 @@ static int ff_h264_check_intra4x4_pred_mode(int8_t *pred_mode_cache,
 
     return 0;
 }
+#endif // !H264PRED_RV40
