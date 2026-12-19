@@ -275,7 +275,7 @@ export class RealMediaDemux
 				const ph = this.reader.read(pos, 13);
 				const packetVersion = readU16(ph, 0);
 				const length = readU16(ph, 2);
-				if (packetVersion > 1 || length < 12 || pos + length > size) {
+				if (packetVersion > 1 || length < 12) {
 					break;
 				}
 				const headerBytes = packetVersion === 0 ? 12 : 13;
@@ -285,6 +285,14 @@ export class RealMediaDemux
 				const multi = packetVersion === 0 ? Math.max((ph[10] >> 1) - 1, 0) << 16 : 0;
 				const flags = packetVersion === 0 ? ph[11] : ph[12];
 				const st = this.streams.find((s) => s.id === multi + number);
+				if (pos + length > size) {
+					// The file ends inside this packet. An audio one still counts, its missing bytes zeros (rmdec.c's
+					// readfull): it can be the one that completes an interleaver block (fate-suite sipr/sipr_16k.rm).
+					if (st?.kind === KIND_AUDIO && size - pos > headerBytes) {
+						st.packets.push({offset: pos + headerBytes, length: size - pos - headerBytes, timestamp, flags});
+					}
+					break;
+				}
 				if (st) {
 					st.packets.push({offset: pos + headerBytes, length: length - headerBytes, timestamp, flags});
 				}
