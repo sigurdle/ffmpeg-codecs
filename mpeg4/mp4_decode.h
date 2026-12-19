@@ -184,6 +184,8 @@ struct Mp4Decoder {
     uint8_t* bwd_field_select;    // [mb*2 + field] (ffmpeg next_pic.ref_index[0])
     int16_t* p_field_mv;          // [mb*4 + field*2 + x/y] (ffmpeg p_field_mv_table)
     int last_output_is_b;         // 1 if the most recent decode produced a B (output = bY/U/V)
+    int edge_clip;                // 4MV MC clips each 8x8 source to the display size, as ffmpeg's apply_8x8 and
+                                  // chroma_4mv_motion do (the RealVideo decoder sets it; see MP4_EDGECLIP below)
 
     // Data-partitioned VOPs: per-MB state carried from partitions A/B to C
     // (ffmpeg cur_pic.mb_type / cbp_table / qscale_table / pred_dir_table).
@@ -851,20 +853,20 @@ static inline void mp4_mc_pred(Mp4Decoder* d, uint8_t* destY, uint8_t* destU, ui
             if (d->quarter_sample) {            // qpel luma (ffmpeg apply_8x8)
                 int dxy = ((my & 3) << 2) | (mx & 3);
                 int sx = d->mb_x * 16 + bx + (mx >> 2), sy = d->mb_y * 16 + byy + (my >> 2);
-#if MP4_EDGECLIP
-                sx = mp4_clampi(sx, -16, d->width);  if (sx == d->width)  dxy &= ~3;
-                sy = mp4_clampi(sy, -16, d->height); if (sy == d->height) dxy &= ~12;
-#endif
+                if (MP4_EDGECLIP || d->edge_clip) {
+                    sx = mp4_clampi(sx, -16, d->width);  if (sx == d->width)  dxy &= ~3;
+                    sy = mp4_clampi(sy, -16, d->height); if (sy == d->height) dxy &= ~12;
+                }
                 mp4_qpel_luma(destY + yoff + byy * d->yStride + bx, d->yStride, refY, d->yStride,
                               d->codedW, d->codedH, sx, sy, 8, dxy, rnd, avg, full, 9);
                 sumx += mx / 2; sumy += my / 2; // trunc toward zero
             } else {                            // half-pel luma (M2)
                 int dxy = ((my & 1) << 1) | (mx & 1);
                 int sx = d->mb_x * 16 + bx + (mx >> 1), sy = d->mb_y * 16 + byy + (my >> 1);
-#if MP4_EDGECLIP
-                sx = mp4_clampi(sx, -16, d->width);  if (sx == d->width)  dxy &= ~1;
-                sy = mp4_clampi(sy, -16, d->height); if (sy == d->height) dxy &= ~2;
-#endif
+                if (MP4_EDGECLIP || d->edge_clip) {
+                    sx = mp4_clampi(sx, -16, d->width);  if (sx == d->width)  dxy &= ~1;
+                    sy = mp4_clampi(sy, -16, d->height); if (sy == d->height) dxy &= ~2;
+                }
                 mp4_mc_block(destY + yoff + byy * d->yStride + bx, d->yStride, refY, d->yStride,
                              d->codedW, d->codedH, 8, 8, sx, sy, dxy, rb, avg);
                 sumx += mx; sumy += my;
@@ -875,10 +877,10 @@ static inline void mp4_mc_pred(Mp4Decoder* d, uint8_t* destY, uint8_t* destU, ui
         int dxy = ((my & 1) << 1) | (mx & 1);
         mx >>= 1; my >>= 1;
         int sx = d->mb_x * 8 + mx, sy = d->mb_y * 8 + my;
-#if MP4_EDGECLIP
-        sx = mp4_clampi(sx, -8, d->width >> 1);  if (sx == (d->width >> 1))  dxy &= ~1;
-        sy = mp4_clampi(sy, -8, d->height >> 1); if (sy == (d->height >> 1)) dxy &= ~2;
-#endif
+        if (MP4_EDGECLIP || d->edge_clip) {
+            sx = mp4_clampi(sx, -8, d->width >> 1);  if (sx == (d->width >> 1))  dxy &= ~1;
+            sy = mp4_clampi(sy, -8, d->height >> 1); if (sy == (d->height >> 1)) dxy &= ~2;
+        }
         mp4_mc_block(destU + coff, d->cStride, refU, d->cStride, cw, ch, 8, 8, sx, sy, dxy, rb, avg);
         mp4_mc_block(destV + coff, d->cStride, refV, d->cStride, cw, ch, 8, 8, sx, sy, dxy, rb, avg);
     }

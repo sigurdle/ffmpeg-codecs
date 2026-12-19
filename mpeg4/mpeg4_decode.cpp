@@ -26,6 +26,10 @@
     NEWPRED, reduced resolution, scalability, non-8-bit, studio and the H.263
     annexes are gated to a clean UNSUPPORTED return.
 
+    RealVideo 1.0 (RV10) and 2.0 (RV20) -- rv10.c with the H.263 pieces it needs
+    (AIC, modified quantization, long vectors, the loop filter, H.263 B pictures) --
+    ride the same core in rv10_decode.h, behind the rv_* exports below.
+
     -fwrapv is REQUIRED (simple_idct8, dequant, get_xbits sign arithmetic).
 */
 
@@ -36,6 +40,7 @@
 #include "simple_idct8.h"   // ported ff_simple_idct8 (own TU; ffmpeg LGPL)
 #include "mp4_tables.h"     // get_bits reader + VLC/RL machinery + intra tables
 #include "mp4_decode.h"     // header parse + I-VOP intra decode
+#include "rv10_decode.h"    // RealVideo 1.0 / 2.0 on the same H.263 core (rv10.c)
 #include "idct_ref.h"       // verbatim ffmpeg simple_idct8 (test cross-check oracle)
 
 #if defined(__EMSCRIPTEN__)
@@ -111,6 +116,76 @@ KEEP int mp4v_decode_frame(int handle, const uint8_t* inPtr, int len, int* infoP
 KEEP int mp4v_y_ptr(int handle) { mp4::Mp4Decoder* d = (mp4::Mp4Decoder*)(intptr_t)handle; return d ? (int)(intptr_t)mp4::mp4_out_y(d) : 0; }
 KEEP int mp4v_u_ptr(int handle) { mp4::Mp4Decoder* d = (mp4::Mp4Decoder*)(intptr_t)handle; return d ? (int)(intptr_t)mp4::mp4_out_u(d) : 0; }
 KEEP int mp4v_v_ptr(int handle) { mp4::Mp4Decoder* d = (mp4::Mp4Decoder*)(intptr_t)handle; return d ? (int)(intptr_t)mp4::mp4_out_v(d) : 0; }
+
+// -- RealVideo 1.0 / 2.0 (rv10_decode.h) --------------------------------------------
+
+// rv info[] int32 layout (caller-owned):
+// [0]=got_frame [1]=width [2]=height [3]=codedWidth [4]=codedHeight [5]=yStride
+// [6]=cStride [7]=pictType (1=I,2=P,3=B) of the packet decoded [8]=error (0 or the negative code)
+enum { RVI_GOT = 0, RVI_W = 1, RVI_H = 2, RVI_CW = 3, RVI_CH = 4, RVI_YSTRIDE = 5,
+       RVI_CSTRIDE = 6, RVI_PICT = 7, RVI_ERR = 8, RVI_N = 9 };
+
+static void rv_fill_info(mp4::RvDecoder* rv, int* info, int err) {
+    for (int i = 0; i < RVI_N; i++) info[i] = 0;
+    info[RVI_GOT]     = rv->out_kind != mp4::RV_OUT_NONE;
+    info[RVI_W]       = rv->m.width;
+    info[RVI_H]       = rv->m.height;
+    info[RVI_CW]      = rv->m.codedW;
+    info[RVI_CH]      = rv->m.codedH;
+    info[RVI_YSTRIDE] = rv->m.yStride;
+    info[RVI_CSTRIDE] = rv->m.cStride;
+    info[RVI_PICT]    = rv->m.pict_type;
+    info[RVI_ERR]     = err;
+}
+
+// codec: 1 = RV10, 2 = RV20. extradata: the MDPR's codec data after the picture size and
+// rate (8 bytes or more: the version words, then RV20's RPR sizes). Returns a handle, or
+// a negative code (-2 = a version this decoder does not support).
+KEEP int rv_open(int codec, const uint8_t* extradata, int extradata_size, int width, int height) {
+    mp4::RvDecoder* rv = (mp4::RvDecoder*)calloc(1, sizeof(mp4::RvDecoder));
+    if (!rv) return -1;
+    int r = mp4::rv_open(rv, codec, extradata, extradata_size, width, height);
+    if (r < 0) { mp4::rv_free(rv); free(rv); return r; }
+    return (int)(intptr_t)rv;
+}
+
+KEEP void rv_close(int handle) {
+    mp4::RvDecoder* rv = (mp4::RvDecoder*)(intptr_t)handle;
+    if (!rv) return;
+    mp4::rv_free(rv);
+    free(rv);
+}
+
+// Drop the pictures (a seek): the next packet decodes from scratch.
+KEEP void rv_reset(int handle) {
+    mp4::RvDecoder* rv = (mp4::RvDecoder*)(intptr_t)handle;
+    if (rv) mp4::rv_flush(rv);
+}
+
+// Decode one packet [inPtr, inPtr+len); the caller pads >= 8 zero bytes after it. Returns
+// 0 or a negative code; info[RVI_GOT] says whether a picture is ready (rv_y_ptr..).
+KEEP int rv_decode_frame(int handle, const uint8_t* inPtr, int len, int* infoPtr) {
+    mp4::RvDecoder* rv = (mp4::RvDecoder*)(intptr_t)handle;
+    if (!rv || !infoPtr) return -1;
+    int r = mp4::rv_decode_frame(rv, inPtr, len);
+    if (r < 0) rv->out_kind = mp4::RV_OUT_NONE;
+    rv_fill_info(rv, infoPtr, r);
+    return r;
+}
+
+// The end of the stream: a stream with B pictures still holds its last I or P picture,
+// which FFmpeg never outputs. Makes it the output; info[RVI_GOT] says whether there was one.
+KEEP int rv_drain(int handle, int* infoPtr) {
+    mp4::RvDecoder* rv = (mp4::RvDecoder*)(intptr_t)handle;
+    if (!rv || !infoPtr) return -1;
+    rv->out_kind = (!rv->low_delay && rv->have_next && !rv->cur_active) ? mp4::RV_OUT_CUR : mp4::RV_OUT_NONE;
+    rv_fill_info(rv, infoPtr, 0);
+    return 0;
+}
+
+KEEP int rv_y_ptr(int handle) { mp4::RvDecoder* rv = (mp4::RvDecoder*)(intptr_t)handle; return rv ? (int)(intptr_t)mp4::rv_out_plane(rv, 0) : 0; }
+KEEP int rv_u_ptr(int handle) { mp4::RvDecoder* rv = (mp4::RvDecoder*)(intptr_t)handle; return rv ? (int)(intptr_t)mp4::rv_out_plane(rv, 1) : 0; }
+KEEP int rv_v_ptr(int handle) { mp4::RvDecoder* rv = (mp4::RvDecoder*)(intptr_t)handle; return rv ? (int)(intptr_t)mp4::rv_out_plane(rv, 2) : 0; }
 
 // ── self-test hooks ────────────────────────────────────────────────────────────
 
