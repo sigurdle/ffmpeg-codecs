@@ -12,9 +12,7 @@
     warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
     License for more details. The corresponding source is published at github.com/sigurdle/ffmpeg-codecs.
 
-    Not here yet (step D2 of the port): the motion compensation of rv30dsp.c and rv40dsp.c (the RV30
-    third-pel and RV40 quarter-pel luma filters, the chroma filters, the RV40 weighted prediction) and
-    the H.264 quarter-pel functions rv40dsp.c borrows.
+    The motion compensation of rv30dsp.c and rv40dsp.c is in rv34_mc.h.
 */
 
 #ifndef RV34_DSP_H
@@ -26,6 +24,8 @@
 
 namespace rv34 {
 
+static inline uint32_t AV_RN32A(const void* p) { return *(const uint32_t*)p; }
+static inline void AV_WN32A(void* p, uint32_t v) { *(uint32_t*)p = v; }
 static inline int av_clip(int a, int amin, int amax) { return a < amin ? amin : (a > amax ? amax : a); }
 static inline int av_clip_uint8(int a) { return (a & (~255)) ? ((~a) >> 31) & 0xFF : a; }
 #define RV34_ABS(a) ((a) >= 0 ? (a) : (-(a)))

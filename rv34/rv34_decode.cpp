@@ -19,10 +19,7 @@
     License for more details. The corresponding source is published at github.com/sigurdle/ffmpeg-codecs.
 
     The conformance oracle is the ffmpeg CLI: fileformats/tests/RealVideo34Wasm.test.js compares every
-    intra picture with FFmpeg's framemd5.
-
-    State (#3681 step D1): intra pictures, loop filter included, bit-exact. P and B pictures return
-    RV34_ERR_UNSUP until step D2 (the list is in rv34.h).
+    picture (I, P and B, loop filter included) with FFmpeg's framemd5; all are bit-exact.
 
     -fwrapv is REQUIRED (the transforms and dequantization wrap as FFmpeg's do).
 */
@@ -97,8 +94,8 @@ KEEP void rv34_reset(int handle)
     }
 }
 
-// Decode one packet [inPtr, inPtr+len). Returns 0 or a negative code (RV34_ERR_UNSUP = -2 for a P or B
-// picture); info[RVI_GOT] says whether a picture is ready (rv34_y_ptr..). Pictures come out one
+// Decode one packet [inPtr, inPtr+len). Returns 0 or a negative code (RV34_ERR_DATA = -1 for a damaged
+// packet or a B picture with no reference before it); info[RVI_GOT] says whether a picture is ready (rv34_y_ptr..). Pictures come out one
 // reference late, as FFmpeg's: an I or P packet outputs the reference before it, a B packet itself.
 KEEP int rv34_decode_frame(int handle, const uint8_t* inPtr, int len, int* infoPtr)
 {

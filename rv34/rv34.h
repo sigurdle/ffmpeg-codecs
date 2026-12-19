@@ -20,19 +20,17 @@
     Input is FFmpeg's RealVideo packet (what libavformat/rmdec.c and fileformats/helpers/RealMediaDemux.js
     give): the slice count less one, then per slice a 32-bit little-endian flag and offset, then the slices.
 
-    State of the port (#3681 step D1): intra pictures decode in full, loop filter included. A P or B
-    picture returns RV34_ERR_UNSUP. Step D2 adds, at the places marked "D2:":
-      - rv34_decode_inter_mb_header, rv34_decode_mv, rv34_pred_mv, rv34_pred_mv_b, rv34_pred_mv_rv3,
-        calc_add_mv, rv34_pred_b_vector
-      - rv34_mc, rv34_mc_1mv, rv34_mc_2mv, rv34_mc_2mv_skip, rv4_weight (and tmp_b_block)
-      - rv34_decode_inter_macroblock, rv34_set_deblock_coef, is_mv_diff_gt_3
-      - the B picture without a reference (faulty_b) and the dummy reference of a P picture with none
-    Its state is already here: the pictures' motion_val, dmv, the pts and the B weights.
+    State of the port (#3681 steps D1 and D2): I, P and B pictures decode in full, loop filter included.
+    The motion compensation kernels are in rv34_mc.h.
 
     Departures from rv34.c:
       - Error resilience (ff_er_frame_end) is not run: a slice that fails leaves the rest of its picture
         as it was.
       - No frame threading, no skip_frame.
+      - A picture row is mb_width * 16 samples (at least 32), with no border: every block that reaches
+        outside the macroblock area goes through the edge emulation, as FFmpeg's does (its h_edge_pos
+        and v_edge_pos are the macroblock area too).
+      - tmp_b_block_uv holds its four chroma blocks one below the other (rv34.c puts two side by side).
       - The packet is copied with zero padding, and a slice may read into it past its own end (FFmpeg's
         reader stops 8 bits past the slice); a valid slice never does.
 */
@@ -47,14 +45,13 @@
 
 #include "rv34_vlc.h"
 #include "rv34_dsp.h"
+#include "rv34_mc.h"
 #include "../svq3/svq3_gen_tables.h"
 #include "rv34vlc.h"
 #include "rv34data.h"
 
 namespace rv34 {
 
-static inline uint32_t AV_RN32A(const void* p) { return *(const uint32_t*)p; }
-static inline void AV_WN32A(void* p, uint32_t v) { *(uint32_t*)p = v; }
 #define H264PRED_RV40
 #include "../svq3/svq3_intra.inc"
 
@@ -82,6 +79,12 @@ enum {
 #define RV34_IS_INTRA(a)       ((a) & 7)
 #define RV34_IS_INTRA16x16(a)  ((a) & MB_TYPE_INTRA16x16)
 #define RV34_IS_SEPARATE_DC(a) ((a) & MB_TYPE_SEPARATE_DC)
+#define RV34_IS_SKIP(a)        ((a) & MB_TYPE_SKIP)
+#define RV34_IS_16X8(a)        ((a) & MB_TYPE_16x8)
+#define RV34_IS_8X16(a)        ((a) & MB_TYPE_8x16)
+#define RV34_IS_8X8(a)         ((a) & MB_TYPE_8x8)
+
+#define INVALID_VLC 0x80000000
 
 // RV30 and RV40 macroblock types
 enum RV40BlockTypes {
@@ -130,7 +133,7 @@ struct Picture {
     int8_t* qscale_table_base;
     int8_t* qscale_table;
     int16_t (*motion_val_base[2])[2];
-    int16_t (*motion_val[2])[2];    // [dir][x + y * b8_stride], one per 8x8 block (D2)
+    int16_t (*motion_val[2])[2];    // [dir][x + y * b8_stride], one per 8x8 block
     int width, height;              // the picture size it was decoded at
     int pict_type;
 };
@@ -138,6 +141,7 @@ struct Picture {
 static RV34VLC intra_vlcs[NUM_INTRA_TABLES], inter_vlcs[NUM_INTER_TABLES];
 
 static bool rv34_init_tables(void);
+static inline int get_interleaved_se_golomb(GetBits* gb);
 
 struct Rv34Decoder {
     // ---- what rv30.h / rv40.h set (rv30_decode_init, rv40_decode_init) ----
@@ -148,6 +152,7 @@ struct Rv34Decoder {
     const uint8_t* luma_dc_quant_i; // luma subblock DC quantizer for intraframes
     const uint8_t* luma_dc_quant_p; // luma subblock DC quantizer for interframes
     int rv30;                       // indicates which RV variant is currently decoded
+    const Rv34McTables* rdsp;       // the motion compensation functions (ff_rv30dsp_init, ff_rv40dsp_init)
     int max_rpr;
     int orig_width, orig_height;
     uint8_t* extradata;
@@ -157,6 +162,7 @@ struct Rv34Decoder {
     int width, height;              // picture size
     int mb_width, mb_height, mb_stride, mb_num, b8_stride;
     int linesize, uvlinesize;
+    int h_edge_pos, v_edge_pos;     // the macroblock area: where the edge emulation starts
     int pict_type;
     int qscale;
     int mb_x, mb_y;
@@ -183,7 +189,7 @@ struct Rv34Decoder {
     int luma_vlc;                   // which VLC set will be used for decoding of luma blocks
     int chroma_vlc;                 // which VLC set will be used for decoding of chroma blocks
     int is16;                       // current block has additional 16x16 specific features or not
-    int dmv[4][2];                  // differential motion vectors for the current macroblock (D2)
+    int dmv[4][2];                  // differential motion vectors for the current macroblock
     int cur_pts, last_pts, next_pts;
     int scaled_weight;
     int weight1, weight2;           // B-frame distance fractions (0.14) used in motion compensation
@@ -193,6 +199,10 @@ struct Rv34Decoder {
     uint16_t* deblock_coefs;        // deblock coefficients for each macroblock
     int16_t block[16];
     uint32_t avail_cache[3 * 4];    // 8x8 block available flags (for MV prediction)
+    uint8_t* tmp_b_block_y[2];      // temporary blocks for RV4 weighted MC
+    uint8_t* tmp_b_block_uv[4];
+    uint8_t* tmp_b_block_base;
+    uint8_t* edge_emu_buffer;       // mpegvideo's sc.edge_emu_buffer
 
     uint8_t* in_buf;                // the packet, zero padded
     int in_cap;
@@ -232,10 +242,7 @@ struct Rv34Decoder {
         if (parse_slice_header(this, &gb, &si0) < 0 || si0.start) {
             return RV34_ERR_DATA;
         }
-        // D2: inter pictures (and a B picture with no reference, rv34.c's faulty_b).
-        if (si0.type) {
-            return RV34_ERR_UNSUP;
-        }
+        const int faulty_b = !last_pic && si0.type == PICT_TYPE_B;  // a B picture without reference data
 
         // first slice
         if (width != si0.width || height != si0.height || !cbp_luma) {
@@ -245,6 +252,9 @@ struct Rv34Decoder {
             if (!set_size(si0.width, si0.height)) {
                 return RV34_ERR_MEM;
             }
+        }
+        if (faulty_b) {
+            return RV34_ERR_DATA;
         }
         pict_type = si0.type ? si0.type : PICT_TYPE_I;
         if (!frame_start()) {
@@ -374,8 +384,11 @@ struct Rv34Decoder {
             dest[1] = cur_pic->data[1] + mb_y * 8 * uvlinesize + mb_x * 8;
             dest[2] = cur_pic->data[2] + mb_y * 8 * uvlinesize + mb_x * 8;
 
-            // D2: rv34_decode_inter_macroblock where si.type is set.
-            res = decode_intra_macroblock(intra_types + mb_x * 4 + 4);
+            if (si.type) {
+                res = decode_inter_macroblock(intra_types + mb_x * 4 + 4);
+            } else {
+                res = decode_intra_macroblock(intra_types + mb_x * 4 + 4);
+            }
             if (res < 0) {
                 return -1;
             }
@@ -446,6 +459,158 @@ struct Rv34Decoder {
 
         output_intra(intra_types_mb, cbp);
         return 0;
+    }
+
+    int decode_inter_macroblock(int8_t* intra_types_mb)
+    {
+        uint8_t* dst = dest[0];
+        int16_t* const ptr = block;
+        int mb_pos = mb_x + mb_y * mb_stride;
+        int cbp;
+        int q_dc, q_ac, has_ac;
+        int i, j;
+        int dist;
+
+        // Calculate which neighbors are available.
+        set_avail_cache(mb_pos, &dist);
+
+        qscale = si.quant;
+        cbp = decode_inter_mb_header(intra_types_mb);
+        cbp_luma  [mb_pos] = cbp;
+        cbp_chroma[mb_pos] = cbp >> 16;
+        deblock_coefs[mb_pos] = set_deblock_coef() | cbp_luma[mb_pos];
+        cur_pic->qscale_table[mb_pos] = qscale;
+
+        if (cbp == -1) {
+            return -1;
+        }
+
+        if (RV34_IS_INTRA(cur_pic->mb_type[mb_pos])) {
+            if (is16) {
+                output_i16x16(intra_types_mb, cbp);
+            } else {
+                output_intra(intra_types_mb, cbp);
+            }
+            return 0;
+        }
+
+        if (is16) {
+            // Only for RV34_MB_P_MIX16x16
+            int16_t block16[16];
+            memset(block16, 0, 16 * sizeof(*block16));
+            q_dc = rv34_qscale_tab[luma_dc_quant_p[qscale]];
+            q_ac = rv34_qscale_tab[qscale];
+            if (rv34_decode_block(block16, &gb, cur_vlcs, 3, 0, q_dc, q_dc, q_ac)) {
+                rv34_inv_transform_noround(block16);
+            } else {
+                rv34_inv_transform_dc_noround(block16);
+            }
+
+            q_ac = rv34_qscale_tab[qscale];
+
+            for (j = 0; j < 4; j++) {
+                for (i = 0; i < 4; i++, cbp >>= 1) {
+                    int dc = block16[i + j * 4];
+
+                    if (cbp & 1) {
+                        has_ac = rv34_decode_block(ptr, &gb, cur_vlcs, luma_vlc, 0, q_ac, q_ac, q_ac);
+                    } else {
+                        has_ac = 0;
+                    }
+
+                    if (has_ac) {
+                        ptr[0] = dc;
+                        rv34_idct_add(dst + 4 * i, linesize, ptr);
+                    } else {
+                        rv34_idct_dc_add(dst + 4 * i, linesize, dc);
+                    }
+                }
+
+                dst += 4 * linesize;
+            }
+
+            cur_vlcs = choose_vlc_set(si.quant, si.vlc_set, 1);
+        } else {
+            q_ac = rv34_qscale_tab[qscale];
+
+            for (j = 0; j < 4; j++) {
+                for (i = 0; i < 4; i++, cbp >>= 1) {
+                    if (!(cbp & 1)) {
+                        continue;
+                    }
+
+                    process_block(dst + 4 * i, linesize, luma_vlc, 0, q_ac, q_ac);
+                }
+                dst += 4 * linesize;
+            }
+        }
+
+        q_dc = rv34_qscale_tab[rv34_chroma_quant[1][qscale]];
+        q_ac = rv34_qscale_tab[rv34_chroma_quant[0][qscale]];
+
+        for (j = 1; j < 3; j++) {
+            dst = dest[j];
+            for (i = 0; i < 4; i++, cbp >>= 1) {
+                uint8_t* pdst;
+                if (!(cbp & 1)) {
+                    continue;
+                }
+                pdst = dst + (i & 1) * 4 + (i & 2) * 2 * uvlinesize;
+
+                process_block(pdst, uvlinesize, chroma_vlc, 1, q_dc, q_ac);
+            }
+        }
+
+        return 0;
+    }
+
+    static int is_mv_diff_gt_3(int16_t (*motion_val)[2], int step)
+    {
+        int d;
+        d = motion_val[0][0] - motion_val[-step][0];
+        if (d < -3 || d > 3) {
+            return 1;
+        }
+        d = motion_val[0][1] - motion_val[-step][1];
+        if (d < -3 || d > 3) {
+            return 1;
+        }
+        return 0;
+    }
+
+    int set_deblock_coef()
+    {
+        int hmvmask = 0, vmvmask = 0, i, j;
+        int midx = mb_x * 2 + mb_y * 2 * b8_stride;
+        int16_t (*motion_val)[2] = &cur_pic->motion_val[0][midx];
+        for (j = 0; j < 16; j += 8) {
+            for (i = 0; i < 2; i++) {
+                if (is_mv_diff_gt_3(motion_val + i, 1)) {
+                    vmvmask |= 0x11 << (j + i * 2);
+                }
+                if ((j || mb_y) && is_mv_diff_gt_3(motion_val + i, b8_stride)) {
+                    hmvmask |= 0x03 << (j + i * 2);
+                }
+            }
+            motion_val += b8_stride;
+        }
+        if (first_slice_line) {
+            hmvmask &= ~0x000F;
+        }
+        if (!mb_x) {
+            vmvmask &= ~0x1111;
+        }
+        if (rv30) { // RV30 marks both subblocks on the edge for filtering
+            vmvmask |= (vmvmask & 0x4444) >> 1;
+            hmvmask |= (hmvmask & 0x0F00) >> 4;
+            if (mb_x) {
+                deblock_coefs[mb_x - 1 + mb_y * mb_stride] |= (vmvmask & 0x1111) << 3;
+            }
+            if (!first_slice_line) {
+                deblock_coefs[mb_x + (mb_y - 1) * mb_stride] |= (hmvmask & 0xF) << 12;
+            }
+        }
+        return hmvmask | vmvmask;
     }
 
     // The neighbor availability both macroblock decoders start with.
@@ -701,7 +866,526 @@ struct Rv34Decoder {
         return rv34_decode_cbp(&gb, cur_vlcs, is16);
     }
 
-    // D2: rv34_decode_inter_mb_header, the motion vector prediction and the motion compensation.
+    // Decode inter macroblock header and return CBP in case of success, -1 otherwise.
+    int decode_inter_mb_header(int8_t* intra_types_mb)
+    {
+        int mb_pos = mb_x + mb_y * mb_stride;
+        int i, t;
+
+        block_type = decode_mb_info(this);
+        if (block_type == -1) {
+            return -1;
+        }
+        cur_pic->mb_type[mb_pos] = rv34_mb_type_to_lavc[block_type];
+        mb_type[mb_pos] = block_type;
+        if (block_type == RV34_MB_SKIP) {
+            if (pict_type == PICT_TYPE_P) {
+                mb_type[mb_pos] = RV34_MB_P_16x16;
+            }
+            if (pict_type == PICT_TYPE_B) {
+                mb_type[mb_pos] = RV34_MB_B_DIRECT;
+            }
+        }
+        is16 = !!RV34_IS_INTRA16x16(cur_pic->mb_type[mb_pos]);
+        if (decode_mv(block_type) < 0) {
+            return -1;
+        }
+        if (block_type == RV34_MB_SKIP) {
+            for (i = 0; i < 4; i++) {
+                memset(intra_types_mb + i * intra_types_stride, 0, 4);
+            }
+            return 0;
+        }
+        chroma_vlc = 1;
+        luma_vlc   = 0;
+
+        if (RV34_IS_INTRA(cur_pic->mb_type[mb_pos])) {
+            if (is16) {
+                t = get_bits(&gb, 2);
+                for (i = 0; i < 4; i++) {
+                    memset(intra_types_mb + i * intra_types_stride, t, 4);
+                }
+                luma_vlc = 2;
+            } else {
+                if (decode_intra_types(this, &gb, intra_types_mb) < 0) {
+                    return -1;
+                }
+                luma_vlc = 1;
+            }
+            chroma_vlc = 0;
+            cur_vlcs = choose_vlc_set(si.quant, si.vlc_set, 0);
+        } else {
+            for (i = 0; i < 16; i++) {
+                intra_types_mb[(i & 3) + (i >> 2) * intra_types_stride] = 0;
+            }
+            cur_vlcs = choose_vlc_set(si.quant, si.vlc_set, 1);
+            if (mb_type[mb_pos] == RV34_MB_P_MIX16x16) {
+                is16 = 1;
+                chroma_vlc = 1;
+                luma_vlc   = 2;
+                cur_vlcs = choose_vlc_set(si.quant, si.vlc_set, 0);
+            }
+        }
+
+        return rv34_decode_cbp(&gb, cur_vlcs, is16);
+    }
+
+    // ---- motion vectors: prediction, reconstruction, motion compensation --------------------------
+
+    // Decode motion vector differences and perform motion vector reconstruction and motion compensation.
+    int decode_mv(int block_type)
+    {
+        int i, j, k, l;
+        int mv_pos = mb_x * 2 + mb_y * 2 * b8_stride;
+        int next_bt;
+
+        memset(dmv, 0, sizeof(dmv));
+        for (i = 0; i < num_mvs[block_type]; i++) {
+            dmv[i][0] = get_interleaved_se_golomb(&gb);
+            dmv[i][1] = get_interleaved_se_golomb(&gb);
+            if (dmv[i][0] == (int)INVALID_VLC || dmv[i][1] == (int)INVALID_VLC) {
+                dmv[i][0] = dmv[i][1] = 0;
+                return RV34_ERR_DATA;
+            }
+        }
+        switch (block_type) {
+        case RV34_MB_TYPE_INTRA:
+        case RV34_MB_TYPE_INTRA16x16:
+            ZERO8x2(cur_pic->motion_val[0] + mv_pos, b8_stride);
+            return 0;
+        case RV34_MB_SKIP:
+            if (pict_type == PICT_TYPE_P) {
+                ZERO8x2(cur_pic->motion_val[0] + mv_pos, b8_stride);
+                mc_1mv(block_type, 0, 0, 0, 2, 2, 0);
+                break;
+            }
+            // fall through
+        case RV34_MB_B_DIRECT:
+            // surprisingly, it uses motion scheme from next reference frame
+            next_bt = next_pic->mb_type[mb_x + mb_y * mb_stride];
+            if (RV34_IS_INTRA(next_bt) || RV34_IS_SKIP(next_bt)) {
+                ZERO8x2(cur_pic->motion_val[0] + mv_pos, b8_stride);
+                ZERO8x2(cur_pic->motion_val[1] + mv_pos, b8_stride);
+            } else {
+                for (j = 0; j < 2; j++) {
+                    for (i = 0; i < 2; i++) {
+                        for (k = 0; k < 2; k++) {
+                            for (l = 0; l < 2; l++) {
+                                cur_pic->motion_val[l][mv_pos + i + j * b8_stride][k] = calc_add_mv(l, next_pic->motion_val[0][mv_pos + i + j * b8_stride][k]);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!(RV34_IS_16X8(next_bt) || RV34_IS_8X16(next_bt) || RV34_IS_8X8(next_bt))) { // we can use whole macroblock MC
+                mc_2mv(block_type);
+            } else {
+                mc_2mv_skip();
+            }
+            ZERO8x2(cur_pic->motion_val[0] + mv_pos, b8_stride);
+            break;
+        case RV34_MB_P_16x16:
+        case RV34_MB_P_MIX16x16:
+            pred_mv(block_type, 0, 0);
+            mc_1mv(block_type, 0, 0, 0, 2, 2, 0);
+            break;
+        case RV34_MB_B_FORWARD:
+        case RV34_MB_B_BACKWARD:
+            dmv[1][0] = dmv[0][0];
+            dmv[1][1] = dmv[0][1];
+            if (rv30) {
+                pred_mv_rv3(block_type, block_type == RV34_MB_B_BACKWARD);
+            } else {
+                pred_mv_b(block_type, block_type == RV34_MB_B_BACKWARD);
+            }
+            mc_1mv(block_type, 0, 0, 0, 2, 2, block_type == RV34_MB_B_BACKWARD);
+            break;
+        case RV34_MB_P_16x8:
+        case RV34_MB_P_8x16:
+            pred_mv(block_type, 0, 0);
+            pred_mv(block_type, 1 + (block_type == RV34_MB_P_16x8), 1);
+            if (block_type == RV34_MB_P_16x8) {
+                mc_1mv(block_type, 0, 0, 0,         2, 1, 0);
+                mc_1mv(block_type, 0, 8, b8_stride, 2, 1, 0);
+            }
+            if (block_type == RV34_MB_P_8x16) {
+                mc_1mv(block_type, 0, 0, 0, 1, 2, 0);
+                mc_1mv(block_type, 8, 0, 1, 1, 2, 0);
+            }
+            break;
+        case RV34_MB_B_BIDIR:
+            pred_mv_b(block_type, 0);
+            pred_mv_b(block_type, 1);
+            mc_2mv(block_type);
+            break;
+        case RV34_MB_P_8x8:
+            for (i = 0; i < 4; i++) {
+                pred_mv(block_type, i, i);
+                mc_1mv(block_type, (i & 1) << 3, (i & 2) << 2, (i & 1) + (i >> 1) * b8_stride, 1, 1, 0);
+            }
+            break;
+        }
+
+        return 0;
+    }
+
+    /*
+     * Motion vector prediction.
+     *
+     * Motion prediction performed for the block by using median prediction of motion vectors from the
+     * left, top and right top blocks but in corner cases some other vectors may be used instead.
+     */
+    void pred_mv(int block_type, int subblock_no, int dmv_no)
+    {
+        int mv_pos = mb_x * 2 + mb_y * 2 * b8_stride;
+        int A[2] = {0}, B[2], C[2];
+        int i, j;
+        int mx, my;
+        uint32_t* avail = avail_cache + avail_indexes[subblock_no];
+        int c_off = part_sizes_w[block_type];
+        int16_t (*motion_val)[2] = cur_pic->motion_val[0];
+
+        mv_pos += (subblock_no & 1) + (subblock_no >> 1) * b8_stride;
+        if (subblock_no == 3) {
+            c_off = -1;
+        }
+
+        if (avail[-1]) {
+            A[0] = motion_val[mv_pos - 1][0];
+            A[1] = motion_val[mv_pos - 1][1];
+        }
+        if (avail[-4]) {
+            B[0] = motion_val[mv_pos - b8_stride][0];
+            B[1] = motion_val[mv_pos - b8_stride][1];
+        } else {
+            B[0] = A[0];
+            B[1] = A[1];
+        }
+        if (!avail[c_off - 4]) {
+            if (avail[-4] && (avail[-1] || rv30)) {
+                C[0] = motion_val[mv_pos - b8_stride - 1][0];
+                C[1] = motion_val[mv_pos - b8_stride - 1][1];
+            } else {
+                C[0] = A[0];
+                C[1] = A[1];
+            }
+        } else {
+            C[0] = motion_val[mv_pos - b8_stride + c_off][0];
+            C[1] = motion_val[mv_pos - b8_stride + c_off][1];
+        }
+        mx = mid_pred(A[0], B[0], C[0]);
+        my = mid_pred(A[1], B[1], C[1]);
+        mx += dmv[dmv_no][0];
+        my += dmv[dmv_no][1];
+        for (j = 0; j < part_sizes_h[block_type]; j++) {
+            for (i = 0; i < part_sizes_w[block_type]; i++) {
+                motion_val[mv_pos + i + j * b8_stride][0] = mx;
+                motion_val[mv_pos + i + j * b8_stride][1] = my;
+            }
+        }
+    }
+
+    // Calculate motion vector component that should be added for direct blocks.
+    int calc_add_mv(int dir, int val)
+    {
+        int mul = dir ? -mv_weight2 : mv_weight1;
+
+        return (int)(val * (unsigned)mul + 0x2000) >> 14;
+    }
+
+    // Predict motion vector for B-frame macroblock.
+    static inline void pred_b_vector(int A[2], int B[2], int C[2], int A_avail, int B_avail, int C_avail, int* mx, int* my)
+    {
+        if (A_avail + B_avail + C_avail != 3) {
+            *mx = A[0] + B[0] + C[0];
+            *my = A[1] + B[1] + C[1];
+            if (A_avail + B_avail + C_avail == 2) {
+                *mx /= 2;
+                *my /= 2;
+            }
+        } else {
+            *mx = mid_pred(A[0], B[0], C[0]);
+            *my = mid_pred(A[1], B[1], C[1]);
+        }
+    }
+
+    // Motion vector prediction for B-frames.
+    void pred_mv_b(int block_type, int dir)
+    {
+        int mb_pos = mb_x + mb_y * mb_stride;
+        int mv_pos = mb_x * 2 + mb_y * 2 * b8_stride;
+        int A[2] = { 0 }, B[2] = { 0 }, C[2] = { 0 };
+        int has_A = 0, has_B = 0, has_C = 0;
+        int mx, my;
+        int i, j;
+        const int mask = dir ? MB_TYPE_BACKWARD_MV : MB_TYPE_FORWARD_MV;
+        int type = cur_pic->mb_type[mb_pos];
+
+        if ((avail_cache[6 - 1] & type) & mask) {
+            A[0] = cur_pic->motion_val[dir][mv_pos - 1][0];
+            A[1] = cur_pic->motion_val[dir][mv_pos - 1][1];
+            has_A = 1;
+        }
+        if ((avail_cache[6 - 4] & type) & mask) {
+            B[0] = cur_pic->motion_val[dir][mv_pos - b8_stride][0];
+            B[1] = cur_pic->motion_val[dir][mv_pos - b8_stride][1];
+            has_B = 1;
+        }
+        if (avail_cache[6 - 4] && (avail_cache[6 - 2] & type) & mask) {
+            C[0] = cur_pic->motion_val[dir][mv_pos - b8_stride + 2][0];
+            C[1] = cur_pic->motion_val[dir][mv_pos - b8_stride + 2][1];
+            has_C = 1;
+        } else if ((mb_x + 1) == mb_width && (avail_cache[6 - 5] & type) & mask) {
+            C[0] = cur_pic->motion_val[dir][mv_pos - b8_stride - 1][0];
+            C[1] = cur_pic->motion_val[dir][mv_pos - b8_stride - 1][1];
+            has_C = 1;
+        }
+
+        pred_b_vector(A, B, C, has_A, has_B, has_C, &mx, &my);
+
+        mx += dmv[dir][0];
+        my += dmv[dir][1];
+
+        for (j = 0; j < 2; j++) {
+            for (i = 0; i < 2; i++) {
+                cur_pic->motion_val[dir][mv_pos + i + j * b8_stride][0] = mx;
+                cur_pic->motion_val[dir][mv_pos + i + j * b8_stride][1] = my;
+            }
+        }
+        if (block_type == RV34_MB_B_BACKWARD || block_type == RV34_MB_B_FORWARD) {
+            ZERO8x2(cur_pic->motion_val[!dir] + mv_pos, b8_stride);
+        }
+    }
+
+    // Motion vector prediction - RV3 version. (rv34.c's takes the block type and direction and uses neither.)
+    void pred_mv_rv3(int block_type, int dir)
+    {
+        int mv_pos = mb_x * 2 + mb_y * 2 * b8_stride;
+        int A[2] = {0}, B[2], C[2];
+        int i, j, k;
+        int mx, my;
+        uint32_t* avail = avail_cache + avail_indexes[0];
+
+        (void)block_type;
+        (void)dir;
+        if (avail[-1]) {
+            A[0] = cur_pic->motion_val[0][mv_pos - 1][0];
+            A[1] = cur_pic->motion_val[0][mv_pos - 1][1];
+        }
+        if (avail[-4]) {
+            B[0] = cur_pic->motion_val[0][mv_pos - b8_stride][0];
+            B[1] = cur_pic->motion_val[0][mv_pos - b8_stride][1];
+        } else {
+            B[0] = A[0];
+            B[1] = A[1];
+        }
+        if (!avail[-4 + 2]) {
+            if (avail[-4] && (avail[-1])) {
+                C[0] = cur_pic->motion_val[0][mv_pos - b8_stride - 1][0];
+                C[1] = cur_pic->motion_val[0][mv_pos - b8_stride - 1][1];
+            } else {
+                C[0] = A[0];
+                C[1] = A[1];
+            }
+        } else {
+            C[0] = cur_pic->motion_val[0][mv_pos - b8_stride + 2][0];
+            C[1] = cur_pic->motion_val[0][mv_pos - b8_stride + 2][1];
+        }
+        mx = mid_pred(A[0], B[0], C[0]);
+        my = mid_pred(A[1], B[1], C[1]);
+        mx += dmv[0][0];
+        my += dmv[0][1];
+        for (j = 0; j < 2; j++) {
+            for (i = 0; i < 2; i++) {
+                for (k = 0; k < 2; k++) {
+                    cur_pic->motion_val[k][mv_pos + i + j * b8_stride][0] = mx;
+                    cur_pic->motion_val[k][mv_pos + i + j * b8_stride][1] = my;
+                }
+            }
+        }
+    }
+
+    /*
+     * Generic motion compensation function.
+     *
+     * block_type: type of the current block
+     * xoff, yoff: offset from the start of the current block
+     * mv_off:     offset to the motion vector information
+     * width, height: size of the current partition in 8x8 blocks
+     * dir:        motion compensation direction (i.e. from the last or the next reference frame)
+     * thirdpel:   motion vectors are specified in 1/3 of pixel
+     * qpel_mc:    a set of functions used to perform luma motion compensation
+     * chroma_mc:  a set of functions used to perform chroma motion compensation
+     */
+    inline void mc(const int block_type, const int xoff, const int yoff, int mv_off,
+                   const int width, const int height, int dir, const int thirdpel, int weighted,
+                   const qpel_mc_func (*qpel_mc)[16], const h264_chroma_mc_func* chroma_mc)
+    {
+        uint8_t *Y, *U, *V;
+        const uint8_t *srcY, *srcU, *srcV;
+        int dxy, mx, my, umx, umy, lx, ly, uvmx, uvmy, src_x, src_y, uvsrc_x, uvsrc_y;
+        int mv_pos = mb_x * 2 + mb_y * 2 * b8_stride + mv_off;
+        int is16x16 = 1;
+        int emu = 0;
+        int16_t* motion_val = cur_pic->motion_val[dir][mv_pos];
+        const Picture* ref = dir ? next_pic : last_pic;
+
+        if (thirdpel) {
+            int chroma_mx, chroma_my;
+            mx = (motion_val[0] + (3 << 24)) / 3 - (1 << 24);
+            my = (motion_val[1] + (3 << 24)) / 3 - (1 << 24);
+            lx = (motion_val[0] + (3 << 24)) % 3;
+            ly = (motion_val[1] + (3 << 24)) % 3;
+            chroma_mx = motion_val[0] / 2;
+            chroma_my = motion_val[1] / 2;
+            umx = (chroma_mx + (3 << 24)) / 3 - (1 << 24);
+            umy = (chroma_my + (3 << 24)) / 3 - (1 << 24);
+            uvmx = chroma_coeffs[(chroma_mx + (3 << 24)) % 3];
+            uvmy = chroma_coeffs[(chroma_my + (3 << 24)) % 3];
+        } else {
+            int cx, cy;
+            mx = motion_val[0] >> 2;
+            my = motion_val[1] >> 2;
+            lx = motion_val[0] & 3;
+            ly = motion_val[1] & 3;
+            cx = motion_val[0] / 2;
+            cy = motion_val[1] / 2;
+            umx = cx >> 2;
+            umy = cy >> 2;
+            uvmx = (cx & 3) << 1;
+            uvmy = (cy & 3) << 1;
+            // due to some flaw RV40 uses the same MC compensation routine for H2V2 and H3V3
+            if (uvmx == 6 && uvmy == 6) {
+                uvmx = uvmy = 4;
+            }
+        }
+
+        dxy = ly * 4 + lx;
+        srcY = ref->data[0];
+        srcU = ref->data[1];
+        srcV = ref->data[2];
+        src_x = mb_x * 16 + xoff + mx;
+        src_y = mb_y * 16 + yoff + my;
+        uvsrc_x = mb_x * 8 + (xoff >> 1) + umx;
+        uvsrc_y = mb_y * 8 + (yoff >> 1) + umy;
+        srcY += src_y * linesize + src_x;
+        srcU += uvsrc_y * uvlinesize + uvsrc_x;
+        srcV += uvsrc_y * uvlinesize + uvsrc_x;
+        if (h_edge_pos - (width << 3) < 6 || v_edge_pos - (height << 3) < 6 ||
+            (unsigned)(src_x - !!lx * 2) > (unsigned)(h_edge_pos - !!lx * 2 - (width  << 3) - 4) ||
+            (unsigned)(src_y - !!ly * 2) > (unsigned)(v_edge_pos - !!ly * 2 - (height << 3) - 4)) {
+            srcY -= 2 + 2 * linesize;
+            svq3_emulated_edge_mc(edge_emu_buffer, srcY, linesize, linesize,
+                                  (width << 3) + 6, (height << 3) + 5,
+                                  src_x - 2, src_y - 2, h_edge_pos, v_edge_pos);
+            srcY = edge_emu_buffer + 2 + 2 * linesize;
+            emu = 1;
+        }
+        if (!weighted) {
+            Y = dest[0] + xoff        + yoff        * linesize;
+            U = dest[1] + (xoff >> 1) + (yoff >> 1) * uvlinesize;
+            V = dest[2] + (xoff >> 1) + (yoff >> 1) * uvlinesize;
+        } else {
+            Y = tmp_b_block_y [dir]         +  xoff       +  yoff       * linesize;
+            U = tmp_b_block_uv[dir * 2]     + (xoff >> 1) + (yoff >> 1) * uvlinesize;
+            V = tmp_b_block_uv[dir * 2 + 1] + (xoff >> 1) + (yoff >> 1) * uvlinesize;
+        }
+
+        if (block_type == RV34_MB_P_16x8) {
+            qpel_mc[1][dxy](Y, srcY, linesize);
+            Y    += 8;
+            srcY += 8;
+        } else if (block_type == RV34_MB_P_8x16) {
+            qpel_mc[1][dxy](Y, srcY, linesize);
+            Y    += 8 * linesize;
+            srcY += 8 * linesize;
+        }
+        is16x16 = (block_type != RV34_MB_P_8x8) && (block_type != RV34_MB_P_16x8) && (block_type != RV34_MB_P_8x16);
+        qpel_mc[!is16x16][dxy](Y, srcY, linesize);
+        if (emu) {
+            uint8_t* uvbuf = edge_emu_buffer;
+
+            svq3_emulated_edge_mc(uvbuf, srcU, uvlinesize, uvlinesize,
+                                  (width << 2) + 1, (height << 2) + 1,
+                                  uvsrc_x, uvsrc_y, h_edge_pos >> 1, v_edge_pos >> 1);
+            srcU = uvbuf;
+            uvbuf += 9 * uvlinesize;
+
+            svq3_emulated_edge_mc(uvbuf, srcV, uvlinesize, uvlinesize,
+                                  (width << 2) + 1, (height << 2) + 1,
+                                  uvsrc_x, uvsrc_y, h_edge_pos >> 1, v_edge_pos >> 1);
+            srcV = uvbuf;
+        }
+        chroma_mc[2 - width](U, srcU, uvlinesize, height * 4, uvmx, uvmy);
+        chroma_mc[2 - width](V, srcV, uvlinesize, height * 4, uvmx, uvmy);
+    }
+
+    void mc_1mv(const int block_type, const int xoff, const int yoff, int mv_off, const int width, const int height, int dir)
+    {
+        mc(block_type, xoff, yoff, mv_off, width, height, dir, rv30, 0, rdsp->put_pixels_tab, rdsp->put_chroma_pixels_tab);
+    }
+
+    void rv4_weight()
+    {
+        rdsp->rv40_weight_pixels_tab[scaled_weight][0](dest[0], tmp_b_block_y[0],  tmp_b_block_y[1],  weight1, weight2, linesize);
+        rdsp->rv40_weight_pixels_tab[scaled_weight][1](dest[1], tmp_b_block_uv[0], tmp_b_block_uv[2], weight1, weight2, uvlinesize);
+        rdsp->rv40_weight_pixels_tab[scaled_weight][1](dest[2], tmp_b_block_uv[1], tmp_b_block_uv[3], weight1, weight2, uvlinesize);
+    }
+
+    void mc_2mv(const int block_type)
+    {
+        int weighted = !rv30 && block_type != RV34_MB_B_BIDIR && weight1 != 8192;
+
+        mc(block_type, 0, 0, 0, 2, 2, 0, rv30, weighted, rdsp->put_pixels_tab, rdsp->put_chroma_pixels_tab);
+        if (!weighted) {
+            mc(block_type, 0, 0, 0, 2, 2, 1, rv30, 0, rdsp->avg_pixels_tab, rdsp->avg_chroma_pixels_tab);
+        } else {
+            mc(block_type, 0, 0, 0, 2, 2, 1, rv30, 1, rdsp->put_pixels_tab, rdsp->put_chroma_pixels_tab);
+            rv4_weight();
+        }
+    }
+
+    void mc_2mv_skip()
+    {
+        int i, j;
+        int weighted = !rv30 && weight1 != 8192;
+
+        for (j = 0; j < 2; j++) {
+            for (i = 0; i < 2; i++) {
+                mc(RV34_MB_P_8x8, i * 8, j * 8, i + j * b8_stride, 1, 1, 0, rv30, weighted,
+                   rdsp->put_pixels_tab, rdsp->put_chroma_pixels_tab);
+                mc(RV34_MB_P_8x8, i * 8, j * 8, i + j * b8_stride, 1, 1, 1, rv30, weighted,
+                   weighted ? rdsp->put_pixels_tab : rdsp->avg_pixels_tab,
+                   weighted ? rdsp->put_chroma_pixels_tab : rdsp->avg_chroma_pixels_tab);
+            }
+        }
+        if (weighted) {
+            rv4_weight();
+        }
+    }
+
+    // Zeroes the four motion vectors of a macroblock (rv34.c's ZERO8x2).
+    static inline void ZERO8x2(int16_t (*mv)[2], int stride)
+    {
+        memset(mv, 0, 2 * sizeof(*mv));
+        memset(mv + stride, 0, 2 * sizeof(*mv));
+    }
+
+    static inline int mid_pred(int a, int b, int c)
+    {
+        if (a > b) {
+            if (c > b) {
+                if (c > a) b = a;
+                else       b = c;
+            }
+        } else {
+            if (b > c) {
+                if (c > a) b = c;
+                else       b = a;
+            }
+        }
+        return b;
+    }
 
     // Select VLC set for decoding from current quantizer, modifier and frame type.
     static inline const RV34VLC* choose_vlc_set(int quant, int mod, int type)
@@ -849,6 +1533,8 @@ struct Rv34Decoder {
     // ---- pictures and sizes -----------------------------------------------------------------------
 
     // ff_mpv_frame_start: a non-B picture becomes the next reference and the one before it the last.
+    // ff_mpv_alloc_dummy_frames: a P picture with no reference gets a gray one (which is then output,
+    // as FFmpeg outputs it), a B picture with no next reference an empty one.
     bool frame_start()
     {
         Picture* fresh = nullptr;
@@ -874,7 +1560,52 @@ struct Rv34Decoder {
         fresh->width = width;
         fresh->height = height;
         fresh->pict_type = pict_type;
+
+        if (!last_pic && pict_type != PICT_TYPE_I) {
+            last_pic = dummy_picture(0x80);
+            if (!last_pic) {
+                return false;
+            }
+        }
+        if (!next_pic && pict_type == PICT_TYPE_B) {
+            next_pic = dummy_picture(0);
+            if (!next_pic) {
+                return false;
+            }
+        }
         return true;
+    }
+
+    // A picture none of cur_pic, last_pic and next_pic is using, its macroblock arrays cleared and its
+    // planes zero with the picture area (not the padding to whole macroblocks) at `fill`.
+    Picture* dummy_picture(int fill)
+    {
+        Picture* p = nullptr;
+        for (int i = 0; i < 3 && !p; i++) {
+            if (&pool[i] != cur_pic && &pool[i] != last_pic && &pool[i] != next_pic) {
+                p = &pool[i];
+            }
+        }
+        if (!p) {
+            return nullptr;
+        }
+        free_picture(p);
+        if (!alloc_picture(p)) {
+            return nullptr;
+        }
+        p->width = width;
+        p->height = height;
+        p->pict_type = PICT_TYPE_P;
+        if (fill) {
+            for (int y = 0; y < height; y++) {
+                memset(p->data[0] + y * linesize, fill, width);
+            }
+            for (int y = 0; y < (height + 1) >> 1; y++) {
+                memset(p->data[1] + y * uvlinesize, 0x80, (width + 1) >> 1);
+                memset(p->data[2] + y * uvlinesize, 0x80, (width + 1) >> 1);
+            }
+        }
+        return p;
     }
 
     // finish_frame: what the picture just decoded outputs.
@@ -906,8 +1637,10 @@ struct Rv34Decoder {
         mb_stride = mb_width + 1;
         b8_stride = mb_width * 2 + 1;
         mb_num = mb_width * mb_height;
-        linesize = mb_width * 16;
-        uvlinesize = mb_width * 8;
+        h_edge_pos = mb_width * 16;
+        v_edge_pos = mb_height * 16;
+        linesize = h_edge_pos < 32 ? 32 : h_edge_pos;   // the edge emulation writes rows of up to 22
+        uvlinesize = linesize >> 1;
 
         intra_types_stride = mb_width * 4 + 4;
         cbp_chroma       = (uint8_t*)calloc(mb_stride * mb_height, sizeof(*cbp_chroma));
@@ -915,11 +1648,19 @@ struct Rv34Decoder {
         deblock_coefs    = (uint16_t*)calloc(mb_stride * mb_height, sizeof(*deblock_coefs));
         intra_types_hist = (int8_t*)malloc(intra_types_stride * 4 * 2 * sizeof(*intra_types_hist));
         mb_type          = (int*)calloc(mb_stride * mb_height, sizeof(*mb_type));
-        if (!(cbp_chroma && cbp_luma && deblock_coefs && intra_types_hist && mb_type)) {
+        tmp_b_block_base = (uint8_t*)malloc(linesize * 48);
+        edge_emu_buffer  = (uint8_t*)malloc(linesize * 24);
+        if (!(cbp_chroma && cbp_luma && deblock_coefs && intra_types_hist && mb_type && tmp_b_block_base && edge_emu_buffer)) {
             free_arrays();
             return false;
         }
         intra_types = intra_types_hist + intra_types_stride * 4;
+        for (int i = 0; i < 2; i++) {
+            tmp_b_block_y[i] = tmp_b_block_base + i * 16 * linesize;
+        }
+        for (int i = 0; i < 4; i++) {
+            tmp_b_block_uv[i] = tmp_b_block_base + 32 * linesize + i * 8 * uvlinesize;
+        }
         return true;
     }
 
@@ -968,6 +1709,9 @@ struct Rv34Decoder {
         free(cbp_luma);
         free(cbp_chroma);
         free(deblock_coefs);
+        free(tmp_b_block_base);
+        free(edge_emu_buffer);
+        tmp_b_block_base = edge_emu_buffer = nullptr;
         intra_types_hist = intra_types = nullptr;
         mb_type = nullptr;
         cbp_luma = nullptr;
@@ -987,6 +1731,7 @@ struct Rv34Decoder {
             return false;
         }
         rv40_pred_init();
+        rv34_mc_init();
         extradata = (uint8_t*)calloc(extra_size + 1, 1);
         if (!extradata) {
             return false;
@@ -1046,6 +1791,34 @@ struct Rv34Decoder {
 
     static int get_pts_diff(int a, int b) { return (a - b + 8192) & 0x1FFF; }
 
+    // translation of RV30/40 macroblock types to lavc ones
+    static constexpr int rv34_mb_type_to_lavc[12] = {
+        MB_TYPE_INTRA,
+        MB_TYPE_INTRA16x16              | MB_TYPE_SEPARATE_DC,
+        MB_TYPE_16x16   | MB_TYPE_FORWARD_MV,
+        MB_TYPE_8x8     | MB_TYPE_FORWARD_MV,
+        MB_TYPE_16x16   | MB_TYPE_FORWARD_MV,
+        MB_TYPE_16x16   | MB_TYPE_BACKWARD_MV,
+        MB_TYPE_SKIP,
+        MB_TYPE_DIRECT2 | MB_TYPE_16x16,
+        MB_TYPE_16x8    | MB_TYPE_FORWARD_MV,
+        MB_TYPE_8x16    | MB_TYPE_FORWARD_MV,
+        MB_TYPE_16x16   | MB_TYPE_BIDIR_MV,
+        MB_TYPE_16x16   | MB_TYPE_FORWARD_MV | MB_TYPE_SEPARATE_DC,
+    };
+
+    // macroblock partition width and height in 8x8 blocks
+    static constexpr uint8_t part_sizes_w[RV34_MB_TYPES] = { 2, 2, 2, 1, 2, 2, 2, 2, 2, 1, 2, 2 };
+    static constexpr uint8_t part_sizes_h[RV34_MB_TYPES] = { 2, 2, 2, 1, 2, 2, 2, 2, 1, 2, 2, 2 };
+
+    // availability index for subblocks
+    static constexpr uint8_t avail_indexes[4] = { 6, 7, 10, 11 };
+
+    // number of motion vectors in each macroblock type
+    static constexpr int num_mvs[RV34_MB_TYPES] = { 0, 0, 1, 4, 1, 1, 0, 0, 2, 2, 2, 1 };
+
+    static constexpr int chroma_coeffs[3] = { 0, 3, 5 };
+
     // mapping of RV30/40 intra prediction types to standard H.264 types
     static constexpr int ittrans[9] = {
         DC_PRED, VERT_PRED, HOR_PRED, DIAG_DOWN_RIGHT_PRED, DIAG_DOWN_LEFT_PRED,
@@ -1097,6 +1870,35 @@ static inline unsigned get_interleaved_ue_golomb(GetBits* gb)
         } while (ret < 0x8000000U && get_bits_left(gb) > 0);
 
         return ret - 1;
+    }
+}
+
+// golomb.h, the non-cached reader's branch.
+static inline int get_interleaved_se_golomb(GetBits* gb)
+{
+    unsigned int buf = get_cache(gb);
+
+    if (buf & 0xAA800000) {
+        buf >>= 32 - 8;
+        skip_bits(gb, ff_interleaved_golomb_vlc_len[buf]);
+
+        return ff_interleaved_se_golomb_vlc_code[buf];
+    } else {
+        int log;
+        skip_bits(gb, 8);
+        buf |= 1 | (get_cache(gb) >> 8);
+
+        if ((buf & 0xAAAAAAAA) == 0) {
+            return (int)INVALID_VLC;
+        }
+
+        for (log = 31; (buf & 0x80000000) == 0; log--) {
+            buf = (buf << 2) - ((buf << log) >> (log - 1)) + (buf >> 30);
+        }
+
+        skip_bits(gb, 63 - 2 * log - 8);
+
+        return (signed)(((((buf << log) >> log) - 1) ^ -(buf & 0x1)) + 1) >> 1;
     }
 }
 

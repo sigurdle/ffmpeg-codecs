@@ -10,8 +10,6 @@
     distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
     warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
     License for more details. The corresponding source is published at github.com/sigurdle/ffmpeg-codecs.
-
-    rv40_decode_mb_info is transcribed but not run until step D2 decodes P and B pictures.
 */
 
 #ifndef RV34_RV40_H
@@ -40,6 +38,7 @@ static bool rv40_init(Rv34Decoder* r)
     r->parse_slice_header = rv40_parse_slice_header;
     r->decode_intra_types = rv40_decode_intra_types;
     r->decode_mb_info     = rv40_decode_mb_info;
+    r->rdsp = &rv40_mc_tables;
     r->loop_filter        = rv40_loop_filter;
     r->luma_dc_quant_i = rv40_luma_dc_quant[0];
     r->luma_dc_quant_p = rv40_luma_dc_quant[1];
@@ -169,7 +168,7 @@ static int rv40_decode_intra_types(Rv34Decoder* r, GetBits* gb, int8_t* dst)
     return 0;
 }
 
-// Decode macroblock information. (Step D2 runs it.)
+// Decode macroblock information.
 static int rv40_decode_mb_info(Rv34Decoder* r)
 {
     GetBits* const gb = &r->gb;
