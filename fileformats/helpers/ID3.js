@@ -1,9 +1,10 @@
 import * as io from "@sigurd/core/io.js";
+import {fillSoundTag, fillTrack, genreName, id3Genres} from "./soundTags.js";
 
 /*
  * ID3 tags, the text of an MP3 file, into a reader's flat `meta`: title, creator, copyright and description, the keys of
- * every other audio reader, which the one merge turns into doc.metadata. Album, track, genre and date have no key there
- * and are not read. Each read fills only what `meta` lacks, so the tag read first wins field by field.
+ * every other audio reader, which the one merge turns into doc.metadata; and album, track, genre and date (soundTags.js), which are
+ * columns only. Each read fills only what `meta` lacks, so the tag read first wins field by field.
  *
  * ID3v2 follows FFmpeg's libavformat/id3v2.c, with its answer to files whose ID3v2.4 frame sizes are not syncsafe. Three
  * departures:
@@ -11,6 +12,7 @@ import * as io from "@sigurd/core/io.js";
  *   - ID3v2.3's compression and encryption flags are its own bits (0x80, 0x40), as in the spec and mutagen: FFmpeg tests
  *     ID3v2.4's bits there.
  *   - A frame ending exactly at the tag's end is a frame: FFmpeg looks for a next id in the audio, and stops.
+ * An attached picture (APIC, ID3v2.2's PIC) is returned as its place in the file, not read: the front cover, else the first.
  * A COMM frame with a description is a program's own data (iTunes' iTunNORM), not the comment: FFmpeg files it apart too.
  * A TXXX frame named "comment" is one: FFmpeg writes its own comments that way.
  */
@@ -32,6 +34,12 @@ const EXTENDED_SIZE_BYTES = 4;
 // A comment's text encoding and language, before its description.
 const COMMENT_DESCRIPTION_OFFSET = 1 + 3;
 
+// ID3v2.2's picture type stands behind the encoding and a three-letter format; a MIME type ending in a NUL takes its place later.
+const PICTURE_TYPE_OFFSET_V22 = 1 + 3;
+const PICTURE_FRONT_COVER = 3;
+// Where a picture's own bytes start is looked for: past its MIME type and description.
+const PICTURE_HEAD_BYTES = 1024;
+
 const ENCODING_UTF16_BOM = 1;
 const ENCODING_UTF16_BE = 2;
 /** The decoder of each ID3v2 text encoding, by its number. */
@@ -49,11 +57,37 @@ const TEXT_FRAMES = new Map([
 	[FOURCC("TCOP"), "copyright"],
 	[FOURCC("TCR "), "copyright"],
 ]);
+/** The text frames of soundTags.js: album and track. */
+const SOUND_FRAMES = new Map([
+	[FOURCC("TALB"), "album"],
+	[FOURCC("TAL "), "album"],
+	[FOURCC("TRCK"), "track"],
+	[FOURCC("TRK "), "track"],
+]);
+const GENRE_FRAMES = [FOURCC("TCON"), FOURCC("TCO ")];
+/** The frames a date comes from. A date is told at the end of the tag: the recording's, else the release's, else the year and its day (DDMM). */
+const DATE_FRAMES = new Map([
+	[FOURCC("TDRC"), "recorded"],
+	[FOURCC("TDRL"), "released"],
+	[FOURCC("TYER"), "year"],
+	[FOURCC("TYE "), "year"],
+	[FOURCC("TDAT"), "dayMonth"],
+	[FOURCC("TDA "), "dayMonth"],
+]);
 const COMMENT_FRAMES = [FOURCC("COMM"), FOURCC("COM ")];
+const PICTURE_FRAMES = [FOURCC("APIC"), FOURCC("PIC ")];
 const USER_TEXT_FRAMES = [FOURCC("TXXX"), FOURCC("TXX ")];
+
+export const ID3V2_HEADER_BYTES = 10;
+const ID3V2_FOOTER_FLAG = 0x10;
+export const ID3V1_BYTES = 128;
 
 /** The fields of an ID3v1 tag: [meta key, first byte, past-last byte]. */
 const ID3V1_FIELDS = [["title", 3, 33], ["creator", 33, 63], ["description", 97, 127]];
+const ID3V1_SOUND_FIELDS = [["album", 63, 93], ["releaseDate", 93, 97]];
+// ID3v1.1: a 0 here says that the next byte is the track.
+const ID3V1_TRACK_MARK = 125;
+const ID3V1_GENRE = 127;
 
 /**
  * The NUL-ended string at `start` of a frame's `bytes`, as FFmpeg's decode_str reads it.
@@ -86,8 +120,33 @@ function readString(bytes, start, encoding)
 	return {text: new TextDecoder(label).decode(bytes.subarray(first, stop)).trim(), end: stop + (wide ? 2 : 1)};
 }
 
-/** Frame `id`'s text, into `meta`. */
-function readFrame(id, body, meta)
+/** The strings of a genre frame, with a NUL between them, as one text. */
+function readGenres(body, encoding)
+{
+	const names = [];
+	let string;
+	for (let at = 1; at < body.length && (string = readString(body, at, encoding)); at = string.end) {
+		names.push(...id3Genres(string.text));
+	}
+	return [...new Set(names)].join("; ");
+}
+
+/** The date of a tag from the texts of its DATE_FRAMES. */
+function dateOf({recorded, released, year, dayMonth})
+{
+	const hasDay = /^\d{4}$/.test(year ?? "") && /^\d{4}$/.test(dayMonth ?? "");
+	return recorded || released || (hasDay ? year + "-" + dayMonth.slice(2) + "-" + dayMonth.slice(0, 2) : year) || "";
+}
+
+/** Whether readFrame takes frame `id`. */
+function isTextFrame(id)
+{
+	return TEXT_FRAMES.has(id) || SOUND_FRAMES.has(id) || DATE_FRAMES.has(id) || GENRE_FRAMES.includes(id)
+		|| COMMENT_FRAMES.includes(id) || USER_TEXT_FRAMES.includes(id);
+}
+
+/** Frame `id`'s text, into `meta`; that of a date frame into `dates`, by its name in DATE_FRAMES. */
+function readFrame(id, body, meta, dates)
 {
 	const encoding = body[0];
 	const field = TEXT_FRAMES.get(id);
@@ -96,6 +155,18 @@ function readFrame(id, body, meta)
 		if (value?.text) {
 			meta[field] ??= value.text;
 		}
+		return;
+	}
+	if (GENRE_FRAMES.includes(id)) {
+		fillSoundTag(meta, "genre", readGenres(body, encoding));
+		return;
+	}
+	if (DATE_FRAMES.has(id)) {
+		dates[DATE_FRAMES.get(id)] ??= readString(body, 1, encoding)?.text;
+		return;
+	}
+	if (SOUND_FRAMES.has(id)) {
+		fillSoundTag(meta, SOUND_FRAMES.get(id), readString(body, 1, encoding)?.text ?? "");
 		return;
 	}
 	const isComment = COMMENT_FRAMES.includes(id);
@@ -108,8 +179,30 @@ function readFrame(id, body, meta)
 	}
 }
 
+/** A picture frame's type and the byte of `body` its image starts at; null when it holds none. */
+function locatePicture(body, version, unsynchronized)
+{
+	const head = unsynchronized ? withoutUnsynchronization(body.subarray(0, PICTURE_HEAD_BYTES)) : body.subarray(0, PICTURE_HEAD_BYTES);
+	const at = version === 2 ? PICTURE_TYPE_OFFSET_V22 : head.indexOf(0, 1) + 1;
+	const description = at > 0 && at < head.length ? readString(head, at + 1, head[0]) : null;
+	if (!description || description.end >= head.length) {
+		return null;
+	}
+	let start = description.end;
+	if (unsynchronized) {
+		// Back to the stored bytes: one more for each 0 that was taken out before it.
+		for (let i = 0; i < start; ++i) {
+			if (body[i] === 0xFF && body[i + 1] === 0) {
+				++start;
+				++i;
+			}
+		}
+	}
+	return {type: head[at], start};
+}
+
 /** The bytes with the 0 that follows each 0xFF gone. */
-function withoutUnsynchronization(bytes)
+export function withoutUnsynchronization(bytes)
 {
 	const out = new Uint8Array(bytes.length);
 	let length = 0;
@@ -148,7 +241,7 @@ function syncsafeValue(size)
  */
 function readFrameSizeV24(stream, bytes, bytesLeft)
 {
-	const size = stream.readUint32();
+	const size = stream.readUint32BE();
 	if (size <= 0x7F) {
 		return size;
 	}
@@ -163,27 +256,56 @@ function readFrameSizeV24(stream, bytes, bytesLeft)
 	return isFrameStart(bytes, data + size) ? size : -1;
 }
 
+/** Whether `header`, the first ID3V2_HEADER_BYTES of a tag or fewer at a file's end, opens an ID3v2 tag. */
+export function isID3v2(header)
+{
+	return header.length === ID3V2_HEADER_BYTES && header[0] === 0x49 && header[1] === 0x44 && header[2] === 0x33;
+}
+
+/** The bytes between an ID3v2 tag's `header` and its footer, if it has one. */
+export function id3v2BodyBytes(header)
+{
+	return (header[6] & 0x7F) << 21 | (header[7] & 0x7F) << 14 | (header[8] & 0x7F) << 7 | (header[9] & 0x7F);
+}
+
+/** The bytes of a whole ID3v2 tag, from its `header`. */
+export function id3v2TagBytes(header)
+{
+	return ID3V2_HEADER_BYTES + id3v2BodyBytes(header) + (header[5] & ID3V2_FOOTER_FLAG ? ID3V2_HEADER_BYTES : 0);
+}
+
+/** Whether an ID3v1 tag stands at `at` of `bytes`. */
+export function isID3v1(bytes, at)
+{
+	return at >= 0 && bytes[at] === 0x54 && bytes[at + 1] === 0x41 && bytes[at + 2] === 0x47;
+}
+
 /**
- * The text of one ID3v2 tag, into `meta`.
+ * The text of one ID3v2 tag, into `meta`, and where its picture stands.
  *
  * @param {Uint8Array} header the tag's 10 bytes of header
  * @param {Uint8Array} bytes what its header's size covers
  * @param {Object} meta
+ * @param {number} fileOffset where `bytes` stand in the file
+ * @returns {{offset: number, size: number, unsynchronized: boolean}|null} the picture (coverArt.js), null for none
  */
-export function readID3v2(header, bytes, meta)
+export function readID3v2(header, bytes, meta, fileOffset)
 {
+	let cover = null;
+	let coverType = -1;
+	const dates = {recorded: undefined, released: undefined, year: undefined, dayMonth: undefined};
 	const version = header[3];
 	const flags = header[5];
 	if (version < 2 || version > 4 || (version === 2 && flags & FLAG_V22_COMPRESSED)) {
-		return;
+		return null;
 	}
 
-	const stream = new io.BigEndianStream(bytes);
+	const stream = new io.Stream(bytes);
 	if (version > 2 && flags & FLAG_EXTENDED_HEADER && bytes.length >= EXTENDED_SIZE_BYTES) {
-		const size = syncsafeValue(stream.readUint32());
+		const size = syncsafeValue(stream.readUint32BE());
 		const rest = version === 4 ? size - EXTENDED_SIZE_BYTES : size;
 		if (rest < 0) {
-			return;
+			return null;
 		}
 		stream.filePos += rest;
 	}
@@ -196,27 +318,39 @@ export function readID3v2(header, bytes, meta)
 		let size;
 		let frameFlags = 0;
 		if (version === 2) {
-			id = ((stream.readUint16() << 16) | (stream.readUint8() << 8) | 0x20) >>> 0;
-			size = (stream.readUint16() << 8) | stream.readUint8();
+			id = ((stream.readUint16BE() << 16) | (stream.readUint8() << 8) | 0x20) >>> 0;
+			size = (stream.readUint16BE() << 8) | stream.readUint8();
 		} else {
 			id = stream.readFourcc();
-			size = version === 3 ? stream.readUint32() : readFrameSizeV24(stream, bytes, bytes.length - frameStart);
-			frameFlags = stream.readUint16();
+			size = version === 3 ? stream.readUint32BE() : readFrameSizeV24(stream, bytes, bytes.length - frameStart);
+			frameFlags = stream.readUint16BE();
 		}
 		const data = stream.filePos;
 		if (size < 0 || data + size > bytes.length) {
-			return;
+			break;
 		}
 		stream.filePos = data + size;
 
 		const hidden = version === 3 ? FRAME_V23_COMPRESSED_OR_ENCRYPTED : FRAME_V24_COMPRESSED_OR_ENCRYPTED;
-		if (size && !(frameFlags & hidden) && (TEXT_FRAMES.has(id) || COMMENT_FRAMES.includes(id) || USER_TEXT_FRAMES.includes(id))) {
+		const isPicture = PICTURE_FRAMES.includes(id);
+		if (size && !(frameFlags & hidden) && (isPicture || isTextFrame(id))) {
 			const v24Flags = version === 4 ? frameFlags : 0;
-			const body = bytes.subarray(data + (v24Flags & FRAME_V24_DATA_LENGTH ? DATA_LENGTH_BYTES : 0), data + size);
-			const unsynchronized = flags & FLAG_UNSYNCHRONIZED || v24Flags & FRAME_V24_UNSYNCHRONIZED;
-			readFrame(id, unsynchronized ? withoutUnsynchronization(body) : body, meta);
+			const bodyStart = data + (v24Flags & FRAME_V24_DATA_LENGTH ? DATA_LENGTH_BYTES : 0);
+			const body = bytes.subarray(bodyStart, data + size);
+			const unsynchronized = (flags & FLAG_UNSYNCHRONIZED) !== 0 || (v24Flags & FRAME_V24_UNSYNCHRONIZED) !== 0;
+			if (!isPicture) {
+				readFrame(id, unsynchronized ? withoutUnsynchronization(body) : body, meta, dates);
+			} else if (coverType !== PICTURE_FRONT_COVER) {
+				const picture = locatePicture(body, version, unsynchronized);
+				if (picture && (!cover || picture.type === PICTURE_FRONT_COVER)) {
+					cover = {offset: fileOffset + bodyStart + picture.start, size: body.length - picture.start, unsynchronized};
+					coverType = picture.type;
+				}
+			}
 		}
 	}
+	fillSoundTag(meta, "releaseDate", dateOf(dates));
+	return cover;
 }
 
 /** The text of an ID3v1 tag's 128 bytes, into `meta`. */
@@ -228,4 +362,11 @@ export function readID3v1(bytes, meta)
 			meta[field] ??= text;
 		}
 	}
+	for (const [field, start, end] of ID3V1_SOUND_FIELDS) {
+		fillSoundTag(meta, field, readString(bytes.subarray(start, end), 0, ENCODING_LATIN1).text);
+	}
+	if (bytes[ID3V1_TRACK_MARK] === 0) {
+		fillTrack(meta, bytes[ID3V1_TRACK_MARK + 1], 0);
+	}
+	fillSoundTag(meta, "genre", genreName(bytes[ID3V1_GENRE]));
 }

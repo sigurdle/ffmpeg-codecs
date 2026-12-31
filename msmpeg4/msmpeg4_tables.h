@@ -392,6 +392,20 @@ static const uint8_t ff_wmv1_c_dc_scale_table[32] = {
     14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22
 };
 
+static const uint8_t ff_old_ff_y_dc_scale_table[32] = {
+     0,  8,  8,  8,  8, 10, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23,
+    24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39
+};
+
+// Version 2: MCBPC of P pictures (bit 2 = intra) and of I pictures, {code, len}.
+static const uint8_t ff_v2_mb_type[8][2] = {
+    { 1, 1 }, {    0, 2 }, {    3, 3 }, {    9, 5 },
+    { 5, 4 }, { 0x21, 7 }, { 0x20, 7 }, { 0x11, 6 },
+};
+static const uint8_t ff_v2_intra_cbpc[4][2] = {
+    { 1, 1 }, { 0, 3 }, { 1, 3 }, { 1, 2 },
+};
+
 static const uint16_t ff_msmp4_mb_i_table[64][2] = {
     {  0x1, 1 }, {  0x17,  6 }, {   0x9,  5 }, {   0x5,  5 },
     {  0x6, 5 }, {  0x47,  9 }, {  0x20,  7 }, {  0x10,  7 },

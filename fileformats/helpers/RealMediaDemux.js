@@ -41,7 +41,8 @@ export class RealMediaDemux
 		this.oldFormat = false;		// a bare ".ra\xfd" file: one audio stream and no packet headers
 		this.version = 0;			// the RMF chunk version (0, or 2 for the 64-bit index offset), or the .ra version (3, 4, 5)
 		this.streams = [];			// RealMediaStream, in MDPR order
-		this.meta = {};				// title, author, copyright, comment; the logical-fileinfo properties
+		this.meta = {};				// title, creator, copyright, comment
+		this.fileInfo = {};			// the logical-fileinfo properties, by the names the file gives them
 		this.duration = 0;			// ms, PROP's
 		this.preroll = 0;
 		this.maxBitRate = 0;
@@ -88,7 +89,7 @@ export class RealMediaDemux
 			const size = stream.readUint32();
 			const version = stream.readUint16();
 			if ((size < 10 && chunk !== TAG_DATA) || (version !== 0 && version !== 2)) {
-				throw new Error(`This RealMedia file has a bad ${fourccString(chunk)} chunk (size ${size}, version ${version}).`);
+				throw new Error(`This RealMedia file has a bad ${io.fourccToString(chunk)} chunk (size ${size}, version ${version}).`);
 			}
 			if (chunk === TAG_DATA) {
 				this.dataOffset = pos;
@@ -173,16 +174,16 @@ export class RealMediaDemux
 			readAudioStreamInfo(stream, st, false, this.meta);
 		} else if (v === TAG_LSD) {
 			st.kind = KIND_AUDIO;
-			st.fourcc = "LSD:";
+			st.fourcc = TAG_LSD;
 			st.extradata = stream.readBufferView(size).slice();
 		} else if (mime === "logical-fileinfo") {
 			stream.skipBytes(4);	// the object's size
-			readFileInfo(stream, this.meta);
+			readFileInfo(stream, this.fileInfo);
 			return;		// not a stream: FFmpeg removes it
 		} else {
 			stream.skipBytes(4);
 			if (stream.readFourcc() === TAG_VIDO) {
-				st.fourcc = fourccString(stream.readFourcc());
+				st.fourcc = stream.readFourcc();
 				if (CODEC_NAMES.has(st.fourcc)) {
 					st.kind = KIND_VIDEO;
 					st.width = stream.readUint16();
@@ -309,7 +310,7 @@ export class RealMediaDemux
 		// dnet reads whole AC-3 frames: a half frame is odd in length where the frame is (deschien.ra, 278 bytes), and its
 		// 16-bit words would not swap within it.
 		const len = !st.frameSize ? RAW_PACKET_SIZE :
-			st.fourcc === "dnet" ? st.codedFrameSize * st.subPacketH : st.codedFrameSize * st.subPacketH / 2;
+			st.fourcc === FOURCC("dnet") ? st.codedFrameSize * st.subPacketH : st.codedFrameSize * st.subPacketH / 2;
 		if (len <= 0) {
 			return;
 		}
@@ -341,7 +342,7 @@ export class RealMediaStream
 		this.number = 0;		// the MDPR's stream number
 		this.multi = 0;			// which MDPR of an MLTI (0 for the first, or a plain stream)
 		this.kind = KIND_DATA;
-		this.fourcc = "";		// the codec's: "RV40", "cook", ...; "lpcJ" for a version 3 .ra
+		this.fourcc = 0;		// the codec's: FOURCC("RV40"), FOURCC("cook"), ...; lpcJ for a version 3 .ra; 0 for none
 		this.description = "";
 		this.mime = "";
 		this.maxBitRate = 0;
@@ -372,7 +373,7 @@ export class RealMediaStream
 		this.extradata = null;	// the codec's own data (RealVideo's, cook's, AAC's config), or null
 		this.index = [];		// {timestamp, position, packetNumber} from INDX
 		this.packets = [];		// {offset, length, timestamp, flags} of the payload, in file order
-		this.frames = [];		// video {pieces, sliceOffsets, timestamp, keyframe}; audio {offset, length, block, timestamp, keyframe}
+		this.frames = [];		// video {pieces, sliceOffsets, timestamp, keyframe, firstByte}; audio {offset, length, block, timestamp, keyframe}
 	}
 
 	/** The stream id the data packets name: the MDPR's number, with an MLTI's substream above bit 16. */
@@ -395,7 +396,7 @@ export class RealMediaStream
 	/** The codec's name as the user sees it: "RealVideo 4 (RV40)". */
 	get codecName()
 	{
-		return CODEC_NAMES.get(this.fourcc) ?? (this.fourcc ? `RealMedia codec ${this.fourcc}` : "an unknown RealMedia codec");
+		return CODEC_NAMES.get(this.fourcc) ?? (this.fourcc ? `RealMedia codec ${io.fourccToString(this.fourcc)}` : "an unknown RealMedia codec");
 	}
 }
 
@@ -416,9 +417,9 @@ function readAudioStreamInfo(stream, st, readAll, meta)
 		readMetadata(stream, false, meta);
 		if (start + headerSize >= stream.pos + 2) {
 			stream.readUint8();
-			st.fourcc = readString(stream, stream.readUint8());	// "lpcJ"
+			st.fourcc = readTag(stream);	// lpcJ
 		}
-		st.fourcc ||= "lpcJ";
+		st.fourcc ||= FOURCC("lpcJ");
 		stream.pos = Math.max(stream.pos, start + headerSize);
 		st.sampleRate = 8000;
 		st.channels = 1;
@@ -451,10 +452,10 @@ function readAudioStreamInfo(stream, st, readAll, meta)
 	st.channels = stream.readUint16();
 	if (st.raVersion === 5) {
 		st.interleaver = stream.readFourcc();
-		st.fourcc = fourccString(stream.readFourcc());
+		st.fourcc = stream.readFourcc();
 	} else {
-		st.interleaver = fourccOfString(readString(stream, stream.readUint8()));
-		st.fourcc = readString(stream, stream.readUint8());
+		st.interleaver = readTag(stream);
+		st.fourcc = readTag(stream);
 	}
 
 	st.blockAlign = st.frameSize;
@@ -462,11 +463,11 @@ function readAudioStreamInfo(stream, st, readAll, meta)
 		stream.skipBytes(st.raVersion === 5 ? 4 : 3);
 		return stream.readUint32();
 	};
-	if (st.fourcc === "28_8") {
+	if (st.fourcc === FOURCC("28_8")) {
 		st.blockAlign = st.codedFrameSize;
-	} else if (st.fourcc === "cook" || st.fourcc === "atrc" || st.fourcc === "sipr") {
+	} else if (st.fourcc === FOURCC("cook") || st.fourcc === FOURCC("atrc") || st.fourcc === FOURCC("sipr")) {
 		const length = readAll ? 0 : codecDataLength();
-		if (st.fourcc === "sipr") {
+		if (st.fourcc === FOURCC("sipr")) {
 			if (st.flavor > 3) {
 				throw new Error(`This RealAudio sipr stream has a bad flavor ${st.flavor}.`);
 			}
@@ -478,7 +479,7 @@ function readAudioStreamInfo(stream, st, readAll, meta)
 			st.blockAlign = st.subPacketSize;
 		}
 		st.extradata = length ? stream.readBufferView(length).slice() : null;
-	} else if (st.fourcc === "raac" || st.fourcc === "racp") {
+	} else if (st.fourcc === FOURCC("raac") || st.fourcc === FOURCC("racp")) {
 		const length = codecDataLength();
 		if (length >= 1) {
 			stream.readUint8();		// the config's kind: 2 for an AudioSpecificConfig
@@ -507,14 +508,14 @@ function checkInterleaver(st)
 		}
 	} else if (st.interleaver !== DEINT_SIPR && st.interleaver !== DEINT_INT0 && st.interleaver !== DEINT_VBRS &&
 		st.interleaver !== DEINT_VBRF) {
-		throw new Error(`This RealAudio stream's interleaver ${fourccString(st.interleaver)} is unknown.`);
+		throw new Error(`This RealAudio stream's interleaver ${io.fourccToString(st.interleaver)} is unknown.`);
 	}
 	if (isBlockInterleaver(st.interleaver) && (st.blockAlign <= 0 || w * h < st.blockAlign)) {
 		throw new Error("This RealAudio stream's block size is bad.");
 	}
 }
 
-/** Title, author, copyright, comment: 16-bit lengths in CONT, 8-bit in a .ra header. */
+/** Title, creator, copyright, comment: 16-bit lengths in CONT, 8-bit in a .ra header. */
 function readMetadata(stream, wide, meta)
 {
 	for (const key of METADATA_KEYS) {
@@ -525,8 +526,8 @@ function readMetadata(stream, wide, meta)
 	}
 }
 
-/** The logical-fileinfo MDPR's properties: each string one into `meta` under its own name. */
-function readFileInfo(stream, meta)
+/** The logical-fileinfo MDPR's properties: each string one into `fileInfo` under its own name. */
+function readFileInfo(stream, fileInfo)
 {
 	if (stream.readUint16() !== 0) {
 		return;
@@ -545,7 +546,7 @@ function readFileInfo(stream, meta)
 		const type = stream.readUint32();
 		const length = stream.readUint16();
 		if (type === 2) {
-			meta[name] = readString(stream, length);
+			fileInfo[name] = readString(stream, length);
 		} else {
 			stream.skipBytes(length);
 		}
@@ -597,7 +598,7 @@ function assembleVideoFrames(reader, st)
 					break;
 				}
 				frames.push({pieces: [{offset: packet.offset + p, length: frameLen}], sliceOffsets: [0], timestamp: frameTimestamp,
-					keyframe: (flags & 2) !== 0});
+					keyframe: (flags & 2) !== 0, firstByte: reader.read(packet.offset + p, 1)[0] ?? 0});
 				p += frameLen;
 			} else {
 				if ((seq & 0x7F) === 1 || curPicNum !== picNum) {
@@ -605,7 +606,7 @@ function assembleVideoFrames(reader, st)
 						break;
 					}
 					pic = {pieces: [], sliceOffsets: [], size: 0, total: len2, slices: ((hdr & 0x3F) << 1) + 1, timestamp,
-						keyframe: (flags & 2) !== 0};
+						keyframe: (flags & 2) !== 0, firstByte: reader.read(packet.offset + p, 1)[0] ?? 0};
 					curPicNum = picNum;
 				}
 				if (type === 2) {
@@ -619,7 +620,8 @@ function assembleVideoFrames(reader, st)
 				pic.size += len;
 				p += len;
 				if (type === 2 || pic.size === pic.total) {
-					frames.push({pieces: pic.pieces, sliceOffsets: pic.sliceOffsets, timestamp: pic.timestamp, keyframe: pic.keyframe});
+					frames.push({pieces: pic.pieces, sliceOffsets: pic.sliceOffsets, timestamp: pic.timestamp, keyframe: pic.keyframe,
+						firstByte: pic.firstByte});
 					pic = null;
 				}
 			}
@@ -670,7 +672,8 @@ function videoFrameBytes(reader, frame)
 /**
  * The stream's audio frames from its packets (ff_rm_parse_packet, ff_rm_retrieve_cache). Int4, genr and sipr fill a block of
  * subPacketH packets, read back in frames of blockAlign bytes; vbrs and vbrf packets hold a count of frames and their
- * lengths; anything else is a frame a packet.
+ * lengths; anything else is a frame a packet. A block whose packets hold less than its rows is left out, but for the last
+ * packet of a file cut short: a frame there is only for bytes there are.
  */
 function collectAudioFrames(reader, st)
 {
@@ -690,6 +693,11 @@ function collectAudioFrames(reader, st)
 			}
 			rows.push(packet);
 			if (rows.length < h) {
+				continue;
+			}
+			const held = rows.reduce((sum, row) => sum + row.length, 0);
+			if (held < (packet === st.packets.at(-1) ? h - 1 : h) * st.frameSize || held === 0) {
+				rows = [];
 				continue;
 			}
 			const block = st.blocks.length;
@@ -724,7 +732,7 @@ function audioFrameBytes(reader, st, frame)
 {
 	if (frame.block < 0) {
 		const bytes = reader.read(frame.offset, Math.min(frame.length, reader.size - frame.offset)).slice();
-		if (st.fourcc === "dnet") {		// AC-3 with its 16-bit words byte-swapped
+		if (st.fourcc === FOURCC("dnet")) {		// AC-3 with its 16-bit words byte-swapped
 			for (let j = 0; j + 1 < bytes.length; j += 2) {
 				const t = bytes[j]; bytes[j] = bytes[j + 1]; bytes[j + 1] = t;
 			}
@@ -799,18 +807,11 @@ function readString(stream, length)
 	return latin1.decode(end < 0 ? bytes : bytes.subarray(0, end));
 }
 
-function fourccString(tag)
+/** A tag stored behind its length byte, as FOURCC gives it: a shorter one ends in zeros, 0 for none. */
+function readTag(stream)
 {
-	return String.fromCharCode(tag >>> 24, (tag >>> 16) & 0xFF, (tag >>> 8) & 0xFF, tag & 0xFF);
-}
-
-function fourccOfString(text)
-{
-	let tag = 0;
-	for (let i = 0; i < 4; i++) {
-		tag = (tag << 8) | (text.charCodeAt(i) & 0xFF || 0);
-	}
-	return tag >>> 0;
+	const bytes = stream.readBufferView(stream.readUint8());
+	return bytes.length ? ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0 : 0;
 }
 
 function readU16(bytes, p)
@@ -855,8 +856,8 @@ const OLD_HEADER_BYTES = 2048;
 /** rm_read_packet's piece of a version 3 .ra: 50 RealAudio 14.4 frames of 20 bytes. */
 const RAW_PACKET_SIZE = 1000;
 
-/** rm.c's ff_rm_metadata: the order of the CONT and .ra strings. */
-const METADATA_KEYS = ["title", "author", "copyright", "comment"];
+/** rm.c's ff_rm_metadata: the order of the CONT and .ra strings, by the names of `meta`. */
+const METADATA_KEYS = ["title", "creator", "copyright", "comment"];
 
 /** rmsipr.c's ff_sipr_subpk_size, by flavor. */
 const SIPR_SUBPACKET_SIZE = [29, 19, 37, 20];
@@ -871,20 +872,20 @@ const SIPR_SWAPS = [
 
 /** rm.c's ff_rm_codec_tags, by the names the user sees. */
 export const CODEC_NAMES = new Map([
-	["RV10", "RealVideo 1 (RV10)"],
-	["RV20", "RealVideo 2 (RV20)"],
-	["RVTR", "RealVideo 2 (RVTR)"],
-	["RV30", "RealVideo 3 (RV30)"],
-	["RV40", "RealVideo 4 (RV40)"],
-	["RV60", "RealVideo 6 (RV60)"],
-	["CLV1", "Clear Video (CLV1)"],
-	["dnet", "RealAudio dnet (AC-3)"],
-	["lpcJ", "RealAudio 14.4 (lpcJ)"],
-	["28_8", "RealAudio 28.8 (28_8)"],
-	["cook", "RealAudio cook"],
-	["atrc", "RealAudio ATRAC3 (atrc)"],
-	["sipr", "RealAudio sipr"],
-	["raac", "RealAudio AAC (raac)"],
-	["racp", "RealAudio HE-AAC (racp)"],
-	["LSD:", "RealAudio Lossless (LSD:)"],
+	[FOURCC("RV10"), "RealVideo 1 (RV10)"],
+	[FOURCC("RV20"), "RealVideo 2 (RV20)"],
+	[FOURCC("RVTR"), "RealVideo 2 (RVTR)"],
+	[FOURCC("RV30"), "RealVideo 3 (RV30)"],
+	[FOURCC("RV40"), "RealVideo 4 (RV40)"],
+	[FOURCC("RV60"), "RealVideo 6 (RV60)"],
+	[FOURCC("CLV1"), "Clear Video (CLV1)"],
+	[FOURCC("dnet"), "RealAudio dnet (AC-3)"],
+	[FOURCC("lpcJ"), "RealAudio 14.4 (lpcJ)"],
+	[FOURCC("28_8"), "RealAudio 28.8 (28_8)"],
+	[FOURCC("cook"), "RealAudio cook"],
+	[FOURCC("atrc"), "RealAudio ATRAC3 (atrc)"],
+	[FOURCC("sipr"), "RealAudio sipr"],
+	[FOURCC("raac"), "RealAudio AAC (raac)"],
+	[FOURCC("racp"), "RealAudio HE-AAC (racp)"],
+	[FOURCC("LSD:"), "RealAudio Lossless (LSD:)"],
 ]);

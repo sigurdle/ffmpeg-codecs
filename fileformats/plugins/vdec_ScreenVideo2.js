@@ -1,4 +1,5 @@
-import {inflateSync, unzlibSync} from "fflate";
+import {inflateSync} from "fflate";
+import {unzlibInto} from "@sigurd/core/deflate.js";
 import ScreenVideoDecoder from "./vdec_ScreenVideo.js";
 
 // Screen Video 2 (FLV/SWF codec 6) -- SCREENV2VIDEOPACKET
@@ -170,9 +171,9 @@ export default class ScreenVideo2Decoder extends ScreenVideoDecoder
 		if (primePrevious){
 			const dictionary = this.keyBlocks[blockIndex];
 			if (!dictionary) throw new Error("no keyframe block to prime from");
-			raw = inflateSync(zdata, {out, dictionary});
+			raw = inflateSync(zdata, {out, dictionary});	// libdeflate takes no dictionary
 		} else {
-			raw = unzlibSync(zdata, {out});
+			raw = out.subarray(0, unzlibInto(zdata, out));
 		}
 		if (keyframe){
 			this.keyBlocks[blockIndex] = raw.slice();

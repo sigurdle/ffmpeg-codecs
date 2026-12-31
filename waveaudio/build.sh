@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build the WAVE audio WASM decoders (MS ADPCM, IMA ADPCM, A-law, mu-law) from waveaudio_decode.cpp.
+# Build the WASM decoders of the sample- and block-framed audio codecs (ADPCM, G.711, G.722, G.726, GSM, MACE) from waveaudio_decode.cpp.
 #
 # Same Emscripten setup as the video codecs here (plugins/vp6/build.sh documents it):
 # the machine's `python` is a Microsoft Store stub, so emcc is driven through the

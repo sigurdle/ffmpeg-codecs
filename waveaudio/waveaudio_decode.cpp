@@ -3,16 +3,20 @@
 	AVI, AIFF-C, VOC and MOV:
 	  0x0002 MS ADPCM, 0x0006 A-law, 0x0007 mu-law, 0x0010 IMA OKI, 0x0011 IMA ADPCM (the WAV form),
 	  0x0020 Yamaha ADPCM, 0x0031 GSM 6.10 (the Microsoft packing), 0x0045 G.726, 0x0200 Creative ADPCM,
+	  0x028F G.722,
 	and the codecs with no WAVE tag of their own, numbered past any: QuickTime's 'ima4', MACE 3:1
-	and 6:1, plain GSM 6.10, G.726 in AIFF's bit order, the SDX2 and CBD2 DPCMs and the Sound
-	Blaster Pro ADPCMs of a VOC.
+	and 6:1, plain GSM 6.10, G.726 in AU's and AIFF's bit order (G.721 is its 4-bit form, G.723 its
+	3- and 5-bit ones), the SDX2 and CBD2 DPCMs, the Sound Blaster Pro ADPCMs of a VOC and AIFF-C's
+	'ADP4', which is the IMA ADPCM FFmpeg calls Westwood's.
 
 	A direct port of FFmpeg n8.1's libavcodec/adpcm.c, adpcm_data.c, adpcm_data.h, adpcm.h, pcm.c,
-	pcm_tablegen.h, mace.c, gsmdec.c, gsmdec_template.c, gsmdec_data.c, msgsmdec.c, g726.c and the
-	SDX2 and CBD2 cases of dpcm.c: get_nb_samples, the cases of adpcm_decode_frame, their
+	pcm_tablegen.h, mace.c, gsmdec.c, gsmdec_template.c, gsmdec_data.c, msgsmdec.c, g726.c, the
+	SDX2 and CBD2 cases of dpcm.c, and of 6.1.1's g722.c, g722dec.c and g722dsp.c: get_nb_samples, the cases of adpcm_decode_frame, their
 	expand_nibble functions, alaw2linear and ulaw2linear.
 
-	Copyright (c) 2001-2003 The FFmpeg project, and the authors those files name. This file is
+	Copyright (c) 2001-2003 The FFmpeg project, and the authors those files name; G.722 is
+	copyright (c) CMU 1993 Computer Science, Speech Group, Chengxiang Lu and Alex Hauptmann, (c) 2005
+	Steve Underwood, (c) 2009 Kenan Gillet, (c) 2010 Martin Storsjo, (c) 2015 Peter Meerwald. This file is
 	free software; you can redistribute it and/or modify it under the terms of the GNU Lesser
 	General Public License as published by the Free Software Foundation; either version 2.1 of
 	the License, or (at your option) any later version. It is distributed WITHOUT ANY WARRANTY;
@@ -53,6 +57,7 @@ enum {
 	WA_GSM_MS = 0x0031,
 	WA_G726 = 0x0045,
 	WA_CT = 0x0200,
+	WA_G722 = 0x028F,
 	WA_IMA_QT = 0x10000,	// past any WAVE tag
 	WA_MACE3,
 	WA_MACE6,
@@ -63,6 +68,7 @@ enum {
 	WA_SBPRO_4,
 	WA_SBPRO_3,
 	WA_SBPRO_2,
+	WA_IMA_WS,
 };
 
 static const int MAX_ADPCM_CHANNELS = 6;
@@ -115,6 +121,26 @@ struct G726State
 	int ap, yu, yl, dms, dml, td, se, sez, y;
 };
 
+/** One of G.722's two sub-bands: its adaptive predictor and quantizer. */
+struct G722Band
+{
+	int16_t s_predictor;		// the predictor's output
+	int32_t s_zero;				// what its zeros give
+	int8_t part_reconst_mem[2];	// the signs of the 2 partly reconstructed before
+	int16_t prev_qtzd_reconst;
+	int16_t pole_mem[2];
+	int32_t diff_mem[6];
+	int16_t zero_mem[6];
+	int16_t log_factor;
+	int16_t scale_factor;
+};
+
+struct G722State
+{
+	G722Band band[2];		// low, high
+	int16_t history[24];	// the 22 before the 2 of this byte, for the synthesis filter
+};
+
 struct WaveAudioCtx
 {
 	int codec;
@@ -130,6 +156,7 @@ struct WaveAudioCtx
 	MaceChannel mace[2];
 	GsmState gsm;
 	G726State g726;
+	G722State g722;
 	int dpcm[2];
 };
 
@@ -276,6 +303,16 @@ static inline int adpcm_ima_oki_expand_nibble(ChannelStatus* c, int nibble)
 	return c->predictor * 16;
 }
 
+static inline int adpcm_ima_expand_nibble(ChannelStatus* c, int nibble)
+{
+	const int step = adpcm_step_table[c->step_index];
+	const int diff = ((2 * (nibble & 7) + 1) * step) >> 3;
+
+	c->step_index = (int16_t)clip(c->step_index + adpcm_index_table[nibble], 0, 88);
+	c->predictor = clip_int16((nibble & 8) ? c->predictor - diff : c->predictor + diff);
+	return c->predictor;
+}
+
 /** The samples per byte of a Sound Blaster Pro ADPCM. */
 static inline int sbpro_samples_per_byte(int codec)
 {
@@ -302,7 +339,10 @@ static int get_nb_samples(const WaveAudioCtx* c, int size)
 	case WA_CT:
 	case WA_YAMAHA:
 	case WA_IMA_OKI:
+	case WA_G722:
 		return size * 2 / ch;
+	case WA_IMA_WS:	// a byte is one channel's 2 samples
+		return size / ch * 2;
 	case WA_SBPRO_4:
 	case WA_SBPRO_3:
 	case WA_SBPRO_2: {
@@ -491,6 +531,21 @@ static int decode_ct_family(WaveAudioCtx* c, int nb_samples)
 			out.put(adpcm_yamaha_expand_nibble(c0, v & 0x0F));
 			out.put(adpcm_yamaha_expand_nibble(c1, v >> 4));
 			break;
+		}
+	}
+	return nb_samples;
+}
+
+/** Bytes take turns by channel, each holding 2 samples of its own, the low code first. */
+static int decode_ima_ws(WaveAudioCtx* c, int nb_samples)
+{
+	const uint8_t* in = c->input;
+	for (int i = 0; i < nb_samples; i += 2) {
+		for (int channel = 0; channel < c->channels; channel++) {
+			int16_t* samples = c->pcm + channel * c->capacity + i;
+			const int v = *in++;
+			samples[0] = (int16_t)adpcm_ima_expand_nibble(&c->status[channel], v & 0x0F);
+			samples[1] = (int16_t)adpcm_ima_expand_nibble(&c->status[channel], v >> 4);
 		}
 	}
 	return nb_samples;
@@ -883,6 +938,82 @@ static int decode_g726(WaveAudioCtx* c, int nb_samples)
 	return nb_samples;
 }
 
+static void g722_adaptive_prediction(G722Band* band, int cur_diff)
+{
+	const int cur_part_reconst = band->s_zero + cur_diff < 0;
+	const int sg0 = cur_part_reconst != band->part_reconst_mem[0] ? 1 : -1;
+	const int sg1 = cur_part_reconst == band->part_reconst_mem[1] ? 1 : -1;
+	band->part_reconst_mem[1] = band->part_reconst_mem[0];
+	band->part_reconst_mem[0] = (int8_t)cur_part_reconst;
+
+	band->pole_mem[1] = (int16_t)clip((sg0 * clip(band->pole_mem[0], -8191, 8191) >> 5) +
+		(sg1 * 128) + (band->pole_mem[1] * 127 >> 7), -12288, 12288);
+	const int limit = 15360 - band->pole_mem[1];
+	band->pole_mem[0] = (int16_t)clip(-192 * sg0 + (band->pole_mem[0] * 255 >> 8), -limit, limit);
+
+	int s_zero = 0;
+	for (int k = 5; k >= 0; k--) {
+		const int next = k ? band->diff_mem[k - 1] : cur_diff * 2;
+		const int step = !cur_diff ? 0 : (band->diff_mem[k] ^ cur_diff) < 0 ? -128 : 128;
+		band->zero_mem[k] = (int16_t)(((band->zero_mem[k] * 255) >> 8) + step);
+		band->diff_mem[k] = next;
+		s_zero += (next * band->zero_mem[k]) >> 15;
+	}
+	band->s_zero = s_zero;
+
+	const int cur_qtzd_reconst = clip_int16((band->s_predictor + cur_diff) * 2);
+	band->s_predictor = (int16_t)clip_int16(band->s_zero + (band->pole_mem[0] * cur_qtzd_reconst >> 15) +
+		(band->pole_mem[1] * band->prev_qtzd_reconst >> 15));
+	band->prev_qtzd_reconst = (int16_t)cur_qtzd_reconst;
+}
+
+static inline int g722_linear_scale_factor(int log_factor)
+{
+	const int wd1 = g722_inv_log2_table[(log_factor >> 6) & 31];
+	const int shift = log_factor >> 11;
+	return shift < 0 ? wd1 >> -shift : wd1 << shift;
+}
+
+static void g722_adapt_quantizer(G722Band* band, int step, int max, int bias)
+{
+	band->log_factor = (int16_t)clip((band->log_factor * 127 >> 7) + step, 0, max);
+	band->scale_factor = (int16_t)g722_linear_scale_factor(band->log_factor - (bias << 11));
+}
+
+/** G.722 at 64 kbit/s: a byte is 2 bits of the high half band over 6 of the low one, and gives 2 samples. */
+static int decode_g722(WaveAudioCtx* c, int size)
+{
+	G722Band* low = &c->g722.band[0];
+	G722Band* high = &c->g722.band[1];
+	int16_t* history = c->g722.history;
+	int16_t* out = c->pcm;
+	for (int n = 0; n < size; n++) {
+		const int ihigh = c->input[n] >> 6;
+		const int ilow = c->input[n] & 0x3F;
+
+		const int rlow = clip((low->scale_factor * g722_low_inv_quant6[ilow] >> 10) + low->s_predictor, -16384, 16383);
+		g722_adaptive_prediction(low, low->scale_factor * g722_low_inv_quant4[ilow >> 2] >> 10);
+		g722_adapt_quantizer(low, g722_low_log_factor_step[ilow >> 2], 18432, 8);
+
+		const int dhigh = high->scale_factor * g722_high_inv_quant[ihigh] >> 10;
+		const int rhigh = clip(dhigh + high->s_predictor, -16384, 16383);
+		g722_adaptive_prediction(high, dhigh);
+		g722_adapt_quantizer(high, g722_high_log_factor_step[ihigh & 1], 22528, 10);
+
+		memmove(history, history + 2, 22 * sizeof(history[0]));
+		history[22] = (int16_t)(rlow + rhigh);
+		history[23] = (int16_t)(rlow - rhigh);
+		int even = 0, odd = 0;
+		for (int k = 0; k < 12; k++) {
+			odd += history[2 * k] * g722_qmf_coeffs[k];
+			even += history[2 * k + 1] * g722_qmf_coeffs[11 - k];
+		}
+		*out++ = (int16_t)clip_int16(even >> 11);
+		*out++ = (int16_t)clip_int16(odd >> 11);
+	}
+	return 2 * size;
+}
+
 /** Every codec's history as it stands before a stream's first byte. */
 static void reset_state(WaveAudioCtx* c)
 {
@@ -890,10 +1021,14 @@ static void reset_state(WaveAudioCtx* c)
 	memset(c->mace, 0, sizeof(c->mace));
 	memset(&c->gsm, 0, sizeof(c->gsm));
 	memset(&c->g726, 0, sizeof(c->g726));
+	memset(&c->g722, 0, sizeof(c->g722));
 	c->dpcm[0] = c->dpcm[1] = 0;
 
 	if (c->codec == WA_CT) {
 		c->status[0].step = c->status[1].step = 511;
+	} else if (c->codec == WA_G722) {
+		c->g722.band[0].scale_factor = 8;
+		c->g722.band[1].scale_factor = 2;
 	} else if (c->codec == WA_G726 || c->codec == WA_G726LE) {
 		G726State* g = &c->g726;
 		for (int i = 0; i < 2; i++) {
@@ -940,6 +1075,7 @@ WaveAudioCtx* wa_open(int codec, int channels, int bits, int blockBytes)
 	case WA_CT:
 	case WA_YAMAHA:
 	case WA_IMA_OKI:
+	case WA_IMA_WS:
 	case WA_MACE3:
 	case WA_MACE6:
 	case WA_SDX2:
@@ -950,6 +1086,7 @@ WaveAudioCtx* wa_open(int codec, int channels, int bits, int blockBytes)
 		if (channels < 1 || channels > 2) return nullptr;
 		break;
 	case WA_GSM:
+	case WA_G722:
 		if (channels != 1) return nullptr;
 		break;
 	case WA_GSM_MS:
@@ -1040,6 +1177,8 @@ int wa_decode(WaveAudioCtx* c, int size)
 	case WA_GSM_MS: decoded = decode_gsm_ms(c); break;
 	case WA_G726:
 	case WA_G726LE: decoded = decode_g726(c, nb_samples); break;
+	case WA_G722: decoded = decode_g722(c, size); break;
+	case WA_IMA_WS: decoded = decode_ima_ws(c, nb_samples); break;
 	case WA_SDX2:
 	case WA_CBD2: decoded = decode_dpcm(c, nb_samples); break;
 	default: decoded = decode_law(c, nb_samples); break;

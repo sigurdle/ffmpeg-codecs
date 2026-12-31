@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build the Microsoft MPEG-4 / WMV1-2 (msmpeg4) WASM decoder from
+# Build the Microsoft MPEG-4 v1-v3 / WMV1-2 (msmpeg4) WASM decoder from
 # msmpeg4_decode.cpp. LGPL-derived (transcription of FFmpeg release/8.1's msmpeg4
 # decoder — see msmpeg4_decode.h) — kept in its OWN wasm binary.
 #

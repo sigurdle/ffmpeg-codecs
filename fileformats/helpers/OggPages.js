@@ -13,6 +13,8 @@
  * stream ends at its EOS page. An empty packet is left out: FFmpeg hands it on and a decoder takes nothing from it.
  */
 
+import {ChunkedFileReader} from "./ChunkedFileReader.js";
+
 const SYNC = [0x4F, 0x67, 0x67, 0x53];		// "OggS"
 const SYNC_BYTES = 4;
 
@@ -34,7 +36,7 @@ export const OGG_FLAG_BOS = 2;
 export const OGG_FLAG_EOS = 4;
 
 /** A page that holds no complete packet's end carries this. */
-const NO_GRANULE = -1;
+export const NO_GRANULE = -1;
 
 /** CRC-32, polynomial 0x04C11DB7, most significant bit first. */
 const CRC_TABLE = Int32Array.from({length: 256}, (_, index) => {
@@ -46,7 +48,7 @@ const CRC_TABLE = Int32Array.from({length: 256}, (_, index) => {
 });
 
 /** The CRC of a page, its own CRC field read as zero. */
-function pageCrc(page)
+export function pageCrc(page)
 {
 	let crc = 0;
 	for (let i = 0; i < page.length; ++i) {
@@ -145,6 +147,37 @@ export class OggPageReader
 			};
 		}
 	}
+}
+
+/**
+ * The granule of the file's last page that has one, read back from the end, where the file ends in the stream `serial`;
+ * NO_GRANULE where it ends in another (a chained file) or in none.
+ */
+export function lastGranuleOf(file, serial)
+{
+	const pages = new OggPageReader(new ChunkedFileReader(file, 2 * MAX_PAGE_BYTES));
+	pages.position = Math.max(file.size - 2 * MAX_PAGE_BYTES, 0);	// a page the file's end cuts, and the whole one before it
+	let granule = NO_GRANULE;
+	for (let page = pages.next(); page; page = pages.next()) {
+		if (page.serial !== serial) {
+			granule = NO_GRANULE;
+		} else if (page.granule !== NO_GRANULE) {
+			granule = page.granule;
+		}
+	}
+	return granule;
+}
+
+/** Whether the file goes on with streams of its own behind the stream `serial`: its last page belongs to none of `serials`, those that begin with it. */
+export function endsInAnotherStream(file, serials)
+{
+	const pages = new OggPageReader(new ChunkedFileReader(file, 2 * MAX_PAGE_BYTES));
+	pages.position = Math.max(file.size - 2 * MAX_PAGE_BYTES, 0);
+	let last = null;
+	for (let page = pages.next(); page; page = pages.next()) {
+		last = page.serial;
+	}
+	return last !== null && !serials.has(last);
 }
 
 /**

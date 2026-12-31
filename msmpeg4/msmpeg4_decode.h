@@ -1,8 +1,8 @@
 /*
-    Microsoft MPEG-4 / Windows Media Video 7-8 (WMV1/WMV2, a.k.a. msmpeg4 v1-v3 +
-    WMV1/WMV2) video decoder — C++/WebAssembly. From-source TRANSCRIPTION of FFmpeg
+    Microsoft MPEG-4 versions 1-3 (DivX 3 is version 3) and Windows Media Video 7-8
+    (WMV1, WMV2) video decoder — C++/WebAssembly. From-source TRANSCRIPTION of FFmpeg
     release/8.1's msmpeg4 decoder (libavcodec/msmpeg4dec.c, msmpeg4.c,
-    msmpeg4data.c, msmpeg4_vc1_data.c) and, for WMV2, wmv2dec.c / wmv2dsp.c /
+    msmpeg4data.c, msmpeg4_vc1_data.c; the slices of h263dec.c) and, for WMV2, wmv2dec.c / wmv2dsp.c /
     intrax8.c / intrax8dsp.c / h263.c (loop filter) — see wmv2_decode.h. FFmpeg is
     LGPL-2.1+; this is an LGPL-derived work in its OWN wasm binary. Conformance oracle
     is the ffmpeg CLI (`ffmpeg -cpuflags 0 -i sample -f rawvideo -pix_fmt yuv420p`),
@@ -15,8 +15,11 @@
     get_bits (mp4_bits.h), the VLC/RL runtime (mp4_vlc.h) and simple_idct8.h — plus
     that port's grid layout, and adds the msmpeg4 layer.
 
-    This file holds the WMV1 picture header and the I/P macroblock layer that WMV2
-    shares (block decode, DC/AC prediction, MV decode, half-pel MC). WMV2 replaces
+    This file holds the picture headers and the I/P macroblock layers of versions 1-3 and
+    WMV1, and what WMV2 shares with them (block decode, DC/AC prediction, MV decode,
+    half-pel MC). Versions 1 and 2 have H.263's macroblock layer (MCBPC, CBPY, MV codes),
+    version 3 that of WMV1; all three have slices that cut the DC and AC prediction, the
+    MPEG-4 scans and coefficient escapes of a fixed length. WMV2 replaces
     the picture header and MB layer, the IDCT, and adds mspel MC, ABT, the H.263 loop
     filter and IntraX8 J-frames (wmv2_decode.h, wmv2_dsp.h, intrax8.h).
 
@@ -31,6 +34,7 @@
 #include <string.h>
 
 #include "../mpeg4/mp4_bits.h"       // get_bits reader (namespace mp4)
+#include "../mpeg4/mp4_tables.h"     // MPEG-4 scans and DC scale, H.263 MCBPC / CBPY / MV codes
 #include "../mpeg4/simple_idct8.h"   // mp4::idct8_put
 #include "msmpeg4_tables.h"          // msm:: tables + VLC/RL builders
 #include "wmv2_dsp.h"                // WMV2 IDCT / ABT / mspel / H.263 loop filter
@@ -56,6 +60,7 @@ struct MsmDecoder {
     int bit_rate, flipflop_rounding;
     int esc3_level_length, esc3_run_length;
     int y_dc_scale, c_dc_scale;
+    int last_dc[3];                   // version 1's DC predictors: Y, Cb, Cr
 
     // Per-MB state.
     int mb_x, mb_y, first_slice_line, ac_pred;
@@ -88,7 +93,9 @@ struct MsmDecoder {
     mp4::VlcTab mb_i;                 // I-frame MB-type VLC
     mp4::VlcTab mv_tab[2];            // P-frame motion-vector VLCs (mv_table_index)
     mp4::VlcTab inter_intra;         // h263_aic_dir VLC (inter_intra_pred)
-    int inter_qscale;                 // qscale rl_inter was last built for
+    mp4::VlcTab cbpc_i, cbpc_p;       // versions 1 and 2: MCBPC of I and P pictures
+    mp4::VlcTab cbpy, mvd;            // versions 1 and 2: CBPY, MV difference
+    mp4::VlcTab dc_size[2];           // versions 1 and 2: size of the DC difference, luma and chroma
 
     // WMV2 (version == MSMP4_WMV2). Extradata flags (decode_ext_header), then the
     // per-picture / per-MB state of wmv2dec.c's WMV2DecContext.
@@ -105,6 +112,34 @@ static inline int decode012(mp4::GetBits* gb) {
     int n = mp4::get_bits1(gb);
     if (n == 0) return 0;
     return mp4::get_bits1(gb) + 1;
+}
+
+// The codes of versions 1 and 2 (msmpeg4_decode_init_static, init_h263_dc_for_msmpeg4).
+static inline void msm_init_v12_tables(MsmDecoder* d) {
+    static mp4::VLCElem cbpc_i_store[1 << 9], cbpc_p_store[1 << 13], cbpy_store[1 << 6], mvd_store[1 << 12];
+    static mp4::VLCElem dc_store[2][1 << 12];
+    if (d->version == MSMP4_V1) {
+        d->cbpc_i.bits = 9; d->cbpc_p.bits = 13;
+        mp4::build_flat_vlc(cbpc_i_store, 9, 9, mp4::ff_h263_intra_MCBPC_code, 1, 1, mp4::ff_h263_intra_MCBPC_bits, 1, 1, NULL);
+        mp4::build_flat_vlc(cbpc_p_store, 13, 28, mp4::ff_h263_inter_MCBPC_code, 1, 1, mp4::ff_h263_inter_MCBPC_bits, 1, 1, NULL);
+    } else {
+        d->cbpc_i.bits = 3; d->cbpc_p.bits = 7;
+        mp4::build_flat_vlc(cbpc_i_store, 3, 4, &ff_v2_intra_cbpc[0][0], 2, 1, &ff_v2_intra_cbpc[0][1], 2, 1, NULL);
+        mp4::build_flat_vlc(cbpc_p_store, 7, 8, &ff_v2_mb_type[0][0], 2, 1, &ff_v2_mb_type[0][1], 2, 1, NULL);
+    }
+    d->cbpc_i.table = cbpc_i_store; d->cbpc_p.table = cbpc_p_store;
+    mp4::build_flat_vlc(cbpy_store, 6, 16, &mp4::ff_h263_cbpy_tab[0][0], 2, 1, &mp4::ff_h263_cbpy_tab[0][1], 2, 1, NULL);
+    d->cbpy.table = cbpy_store; d->cbpy.bits = 6;
+    mp4::build_flat_vlc(mvd_store, 12, 33, &mp4::ff_mvtab[0][0], 2, 1, &mp4::ff_mvtab[0][1], 2, 1, NULL);
+    d->mvd.table = mvd_store; d->mvd.bits = 12;
+    // The size codes are MPEG-4's with every bit inverted; a difference has at most 9 bits.
+    for (int c = 0; c < 2; c++) {
+        const uint8_t (*tab)[2] = c ? mp4::ff_mpeg4_DCtab_chrom : mp4::ff_mpeg4_DCtab_lum;
+        uint16_t codes[10];
+        for (int i = 0; i < 10; i++) codes[i] = (uint16_t)(tab[i][0] ^ ((1 << tab[i][1]) - 1));
+        mp4::build_flat_vlc(dc_store[c], 12, 10, codes, 2, 2, &tab[0][1], 2, 1, NULL);
+        d->dc_size[c].table = dc_store[c]; d->dc_size[c].bits = 12;
+    }
 }
 
 // ── table build (once) ──────────────────────────────────────────────────────────
@@ -138,19 +173,25 @@ static inline void msm_init_tables(MsmDecoder* d) {
     mp4::build_flat_vlc(ii_store, 3, 4, &ff_table_inter_intra[0][0], 2, 1, &ff_table_inter_intra[0][1], 2, 1, NULL);
     d->inter_intra.table = ii_store; d->inter_intra.bits = 3;
 
+    if (d->version <= MSMP4_V2) msm_init_v12_tables(d);
     d->tables_ready = 1;
 }
 
 // Rebuild the inter RL tables (ff_rl_table[3..5]) with the frame's qscale baked into
 // the dequant (qmul=2q, qadd=(q-1)|1) — ffmpeg unquantizes inter coeffs during parse.
+// The tables are one set for all open decoders.
 static inline void msm_build_inter_rl(MsmDecoder* d, int qscale) {
-    if (d->inter_qscale == qscale) return;
     static mp4::RL_VLC_ELEM rli_store[3][1 << 15];
-    int qmul = qscale << 1, qadd = (qscale - 1) | 1;
-    mp4::build_rl(&d->rl_inter[0], rli_store[0], 148,  81, table1_vlc, table1_run, table1_level, qmul, qadd);
-    mp4::build_rl(&d->rl_inter[1], rli_store[1], 168,  99, table4_vlc, table4_run, table4_level, qmul, qadd);
-    mp4::build_rl(&d->rl_inter[2], rli_store[2], 102,  58, ff_inter_vlc, ff_inter_run, ff_inter_level, qmul, qadd);
-    d->inter_qscale = qscale;
+    static mp4::RlTab rl[3];
+    static int built_qscale;
+    if (built_qscale != qscale) {
+        int qmul = qscale << 1, qadd = (qscale - 1) | 1;
+        mp4::build_rl(&rl[0], rli_store[0], 148,  81, table1_vlc, table1_run, table1_level, qmul, qadd);
+        mp4::build_rl(&rl[1], rli_store[1], 168,  99, table4_vlc, table4_run, table4_level, qmul, qadd);
+        mp4::build_rl(&rl[2], rli_store[2], 102,  58, ff_inter_vlc, ff_inter_run, ff_inter_level, qmul, qadd);
+        built_qscale = qscale;
+    }
+    memcpy(d->rl_inter, rl, sizeof(rl));
 }
 
 // ── geometry (mirror of the mpeg4 port's mp4_alloc / block_index) ────────────────
@@ -175,6 +216,10 @@ static inline int msm_alloc(MsmDecoder* d) {
                            d->u = (uint8_t*)malloc(cNeed); d->v = (uint8_t*)malloc(cNeed);
                            d->refU = (uint8_t*)malloc(cNeed); d->refV = (uint8_t*)malloc(cNeed);
                            if (!d->u || !d->v || !d->refU || !d->refV) return MSM_ERR; d->cCap = cNeed; }
+
+    // What a P picture without a picture before it predicts from (ff_mpv_frame_start).
+    memset(d->y, 128, yNeed);    memset(d->u, 128, cNeed);    memset(d->v, 128, cNeed);
+    memset(d->refY, 128, yNeed); memset(d->refU, 128, cNeed); memset(d->refV, 128, cNeed);
 
     int y_size  = d->b8_stride * (2 * d->mb_height + 1);
     int c_size  = d->mb_stride * (d->mb_height + 1);
@@ -206,11 +251,12 @@ static inline int msm_alloc(MsmDecoder* d) {
     d->block_wrap[4] = d->block_wrap[5] = d->mb_stride;
 
     msm_init_tables(d);
-    // WMV1 scans: [0]=inter [1]=intra [2]=intra-h [3]=intra-v (msmpeg4_common_init).
-    memcpy(d->inter_scan, ff_wmv1_scantable[0], 64);
-    memcpy(d->intra_scan, ff_wmv1_scantable[1], 64);
-    memcpy(d->h_scan,     ff_wmv1_scantable[2], 64);
-    memcpy(d->v_scan,     ff_wmv1_scantable[3], 64);
+    // WMV1 scans: [0]=inter [1]=intra [2]=intra-h [3]=intra-v (msmpeg4_common_init); MPEG-4's before it.
+    const int wmv = d->version >= MSMP4_WMV1;
+    memcpy(d->inter_scan, wmv ? ff_wmv1_scantable[0] : mp4::ff_zigzag_direct, 64);
+    memcpy(d->intra_scan, wmv ? ff_wmv1_scantable[1] : mp4::ff_zigzag_direct, 64);
+    memcpy(d->h_scan,     wmv ? ff_wmv1_scantable[2] : mp4::ff_alternate_horizontal_scan, 64);
+    memcpy(d->v_scan,     wmv ? ff_wmv1_scantable[3] : mp4::ff_alternate_vertical_scan, 64);
     msm_make_raster_end(d->intra_scan, d->intra_raster_end);
     return MSM_OK;
 }
@@ -225,11 +271,12 @@ static inline void msm_init_block_index(MsmDecoder* d) {
     d->block_index[5] = ms * (y + mh + 2)     + b8 * mh * 2 + x - 1;
 }
 
-// ff_wmv1 DC scale (WMV1 uses ff_wmv1_*_dc_scale_table for both luma+chroma).
+// The DC scale (ff_msmpeg4_common_init). Version 3's luma table is the one FFmpeg uses unless told not to work around bugs.
 static inline void msm_set_qscale(MsmDecoder* d, int q) {
     if (q < 1) q = 1; else if (q > 31) q = 31;
     d->qscale = q;
-    d->y_dc_scale = ff_wmv1_y_dc_scale_table[q];
+    if (d->version <= MSMP4_V2) { d->y_dc_scale = d->c_dc_scale = 8; return; }
+    d->y_dc_scale = d->version == MSMP4_V3 ? ff_old_ff_y_dc_scale_table[q] : ff_wmv1_y_dc_scale_table[q];
     d->c_dc_scale = ff_wmv1_c_dc_scale_table[q];
 }
 
@@ -260,12 +307,14 @@ static inline int msm_get_dc(const uint8_t* src, int stride, int scale, int bloc
     return (sum + (scale >> 1)) / scale;   // FASTDIV
 }
 
-// ff_msmpeg4_pred_dc, WMV1/WMV2 branch (version > V3).
+// ff_msmpeg4_pred_dc.
 static inline int msm_pred_dc(MsmDecoder* d, int n, int16_t** dc_val_ptr, int* dir_ptr) {
     int scale = (n < 4) ? d->y_dc_scale : d->c_dc_scale;
     int wrap = d->block_wrap[n];
     int16_t* dc_val = d->dc_val + d->block_index[n];
     int a = dc_val[-1], b = dc_val[-1 - wrap], c = dc_val[-wrap];
+    const int wmv = d->version >= MSMP4_WMV1;
+    if (!wmv && d->first_slice_line && (n & 2) == 0) b = c = 1024;
     a = (a + (scale >> 1)) / scale;   // FASTDIV (DC values are non-negative)
     b = (b + (scale >> 1)) / scale;
     c = (c + (scale >> 1)) / scale;
@@ -310,29 +359,55 @@ static inline int msm_pred_dc(MsmDecoder* d, int n, int16_t** dc_val_ptr, int* d
             }
         }
     } else {
-        if (abs(a - b) < abs(b - c)) { pred = c; *dir_ptr = 1; }
-        else                          { pred = a; *dir_ptr = 0; }
+        // Versions 2 and 3 take the top where both are as near.
+        if (abs(a - b) < abs(b - c) + !wmv) { pred = c; *dir_ptr = 1; }
+        else                                 { pred = a; *dir_ptr = 0; }
     }
     *dc_val_ptr = dc_val;
     return pred;
 }
 
-// msmpeg4_decode_dc (WMV1/v3 path). Returns the predicted DC level; updates the
-// predictor grid with level*scale. <0 on illegal VLC.
-static inline int msm_decode_dc(MsmDecoder* d, mp4::GetBits* gb, int n, int* dir_ptr) {
-    int level = msm_dc_vlc(gb, ff_msmp4_dc_tables[d->dc_table_index][n >= 4 ? 1 : 0]);
-    if (level < 0) return -1;
-    if (level == DC_MAX) {
-        level = (int)mp4::get_bits(gb, 8);
-        if (mp4::get_bits1(gb)) level = -level;
-    } else if (level != 0) {
-        if (mp4::get_bits1(gb)) level = -level;
+// The DC difference of versions 1 and 2: a size, that many bits as in H.263, and for size 9 a one behind them.
+// Returns -256..255, or MSM_DC_ILLEGAL.
+enum { MSM_DC_ILLEGAL = -1024 };
+static inline int msm_decode_dc_diff_v12(MsmDecoder* d, mp4::GetBits* gb, int n) {
+    const mp4::VlcTab* tab = &d->dc_size[n >= 4];
+    int size = mp4::get_vlc2(gb, tab->table, tab->bits);
+    if (size <= 0) return size < 0 ? MSM_DC_ILLEGAL : 0;
+    int v = (int)mp4::get_bits(gb, size);
+    if (v >> (size - 1) == 0) v -= (1 << size) - 1;
+    if (size == 9 && (v != -256 || !mp4::get_bits1(gb))) return MSM_DC_ILLEGAL;
+    return v;
+}
+
+// msmpeg4_decode_dc: *level_ptr = the DC level, predicted; updates the predictors.
+static inline int msm_decode_dc(MsmDecoder* d, mp4::GetBits* gb, int n, int* level_ptr, int* dir_ptr) {
+    int level;
+    if (d->version <= MSMP4_V2) {
+        level = msm_decode_dc_diff_v12(d, gb, n);
+        if (level == MSM_DC_ILLEGAL) return MSM_ERR;
+        if (d->version == MSMP4_V1) {
+            int* last = &d->last_dc[n < 4 ? 0 : n - 3];
+            *level_ptr = *last += level;
+            *dir_ptr = 0;
+            return MSM_OK;
+        }
+    } else {
+        level = msm_dc_vlc(gb, ff_msmp4_dc_tables[d->dc_table_index][n >= 4 ? 1 : 0]);
+        if (level < 0) return MSM_ERR;
+        if (level == DC_MAX) {
+            level = (int)mp4::get_bits(gb, 8);
+            if (mp4::get_bits1(gb)) level = -level;
+        } else if (level != 0) {
+            if (mp4::get_bits1(gb)) level = -level;
+        }
     }
     int16_t* dc_val;
     int pred = msm_pred_dc(d, n, &dc_val, dir_ptr);
     level += pred;
     *dc_val = (int16_t)(level * ((n < 4) ? d->y_dc_scale : d->c_dc_scale));
-    return level;
+    *level_ptr = level;
+    return MSM_OK;
 }
 
 // ff_mpeg4_pred_ac (shared with mpeg4; reads/writes the ac_val grid).
@@ -353,21 +428,24 @@ static inline void msm_pred_ac(MsmDecoder* d, int16_t* block, int n, int dir) {
 static inline int msm_decode_block(MsmDecoder* d, mp4::GetBits* gb, int16_t* block, int n, int coded, int intra,
                                    const uint8_t* inter_scan) {
     const mp4::RlTab* rl;
-    int qmul, qadd, i, dc_pred_dir = -1;
+    int qmul, qadd, i, dc_pred_dir = 0, run_diff;
     if (intra) {
         qmul = 1; qadd = 0;                     // raw levels; dequant applies qscale later
-        int level = msm_decode_dc(d, gb, n, &dc_pred_dir);
-        if (level < 0) return MSM_ERR;
+        int level;
+        if (msm_decode_dc(d, gb, n, &level, &dc_pred_dir) != MSM_OK) return MSM_ERR;
+        if (level < 0 && d->inter_intra_pred) level = 0;
+        if (level > 256 * (n < 4 ? d->y_dc_scale : d->c_dc_scale) && !d->inter_intra_pred) return MSM_ERR;
         block[0] = (int16_t)level;
         rl = (n < 4) ? &d->rl[d->rl_table_index] : &d->rl[3 + d->rl_chroma_table_index];
+        run_diff = d->version >= MSMP4_WMV1;
         i = 0;
     } else {
         qmul = d->qscale << 1; qadd = (d->qscale - 1) | 1;   // dequant baked into rl_inter
         rl = &d->rl_inter[d->rl_table_index];
+        run_diff = d->version != MSMP4_V2;
         i = -1;
         if (!coded) { d->block_last_index[n] = -1; return MSM_OK; }
     }
-    const int run_diff = 1;                     // WMV1
     if (intra && !coded) goto not_coded;
     {
         const uint8_t* scan_table = intra ? (d->ac_pred ? (dc_pred_dir == 0 ? d->v_scan : d->h_scan) : d->intra_scan)
@@ -378,9 +456,17 @@ static inline int msm_decode_block(MsmDecoder* d, mp4::GetBits* gb, int16_t* blo
             int run, lvl;
             mp4::get_rl_vlc(gb, rl_vlc, bits, &lvl, &run);
             if (lvl == 0) {                     // escape (msmpeg4 prefix convention)
-                uint32_t cache = mp4::get_cache(gb);
+                // Version 1 has the third kind only, without the bits that tell them apart.
+                uint32_t cache = d->version == MSMP4_V1 ? 0 : mp4::get_cache(gb);
                 if ((cache & 0x80000000u) == 0) {
-                    if ((cache & 0x40000000u) == 0) {
+                    if ((cache & 0x40000000u) == 0 && d->version <= MSMP4_V3) {
+                        if (d->version != MSMP4_V1) mp4::skip_bits(gb, 2);
+                        int bits15 = (int)mp4::get_bits(gb, 15);    // last 1, run 6, level 8
+                        lvl = (int8_t)bits15;
+                        lvl = (lvl > 0) ? lvl * qmul + qadd : lvl * qmul - qadd;
+                        i += ((bits15 >> 8) & 63) + 1;
+                        if (bits15 >> 14) i += 192;
+                    } else if ((cache & 0x40000000u) == 0) {
                         // third escape (WMV1 ESC-3: variable run/level bit lengths)
                         mp4::skip_bits(gb, 2);
                         int last = (int)mp4::show_bits(gb, 1); mp4::skip_bits(gb, 1);
@@ -425,7 +511,11 @@ static inline int msm_decode_block(MsmDecoder* d, mp4::GetBits* gb, int16_t* blo
             }
             if (i > 62) {
                 i -= 192;
-                if (i & ~63) { i = 63; block[scan_table[i]] = (int16_t)lvl; break; }
+                if (i & ~63) {                  // past the end: the coefficient is left out
+                    if (mp4::get_bits_left(gb) < 0) return MSM_ERR;
+                    i = 63;
+                    break;
+                }
                 block[scan_table[i]] = (int16_t)lvl;
                 break;
             }
@@ -467,8 +557,9 @@ static inline void msm_reconstruct_mb(MsmDecoder* d) {
     }
 }
 
-// ── macroblock + frame decode (I-frame) ─────────────────────────────────────────
+// ── macroblock decode (I-frame, version 3 and WMV1) ─────────────────────────────────────────
 static inline int msm_decode_mb_intra(MsmDecoder* d, mp4::GetBits* gb) {
+    if (mp4::get_bits_left(gb) <= 0) return MSM_ERR;
     int code = mp4::get_vlc2(gb, d->mb_i.table, d->mb_i.bits);
     if (code < 0) return MSM_ERR;
     int cbp = 0;
@@ -489,20 +580,6 @@ static inline int msm_decode_mb_intra(MsmDecoder* d, mp4::GetBits* gb) {
     memset(d->block, 0, sizeof(d->block));
     for (int i = 0; i < 6; i++)
         if (msm_decode_block(d, gb, d->block[i], i, (cbp >> (5 - i)) & 1, 1, NULL) < 0) return MSM_ERR;
-    return MSM_OK;
-}
-
-static inline int msm_decode_i_frame(MsmDecoder* d, mp4::GetBits* gb) {
-    msm_set_qscale(d, d->qscale);
-    msm_clean_buffers(d);
-    for (d->mb_y = 0; d->mb_y < d->mb_height; d->mb_y++) {
-        d->first_slice_line = (d->slice_height <= 0) ? (d->mb_y == 0) : (d->mb_y % d->slice_height == 0);
-        for (d->mb_x = 0; d->mb_x < d->mb_width; d->mb_x++) {
-            msm_init_block_index(d);
-            if (msm_decode_mb_intra(d, gb) < 0) return MSM_ERR;
-            msm_reconstruct_mb(d);
-        }
-    }
     return MSM_OK;
 }
 
@@ -601,14 +678,18 @@ static inline void msm_reconstruct_mb_p(MsmDecoder* d) {
     }
 }
 
+static inline void msm_skip_mb(MsmDecoder* d) {
+    d->mb_intra = 0; d->mb_skipped = 1; d->cur_mvx = d->cur_mvy = 0;
+    for (int i = 0; i < 6; i++) d->block_last_index[i] = -1;
+    msm_update_motion_val(d);
+}
+
 // msmpeg4v34_decode_mb (P-frame path).
 static inline int msm_decode_mb_p(MsmDecoder* d, mp4::GetBits* gb) {
     if (mp4::get_bits_left(gb) <= 0) return MSM_ERR;
     d->mb_skipped = 0;
     if (d->use_skip_mb_code && mp4::get_bits1(gb)) {
-        d->mb_intra = 0; d->mb_skipped = 1; d->cur_mvx = d->cur_mvy = 0;
-        for (int i = 0; i < 6; i++) d->block_last_index[i] = -1;
-        msm_update_motion_val(d);
+        msm_skip_mb(d);
         return MSM_OK;
     }
     int code = msm_vlc_slow(gb, ff_table_mb_non_intra, 128, 21);
@@ -633,15 +714,109 @@ static inline int msm_decode_mb_p(MsmDecoder* d, mp4::GetBits* gb) {
     return MSM_OK;
 }
 
+// msmpeg4v2_decode_motion: H.263's code, over twice its range. False on an illegal code.
+static inline bool msm_decode_motion_v12(MsmDecoder* d, mp4::GetBits* gb, int* mv) {
+    int val = mp4::get_vlc2(gb, d->mvd.table, d->mvd.bits);
+    if (val < 0) return false;
+    if (val && mp4::get_bits1(gb)) val = -val;
+    val += *mv;
+    if (val <= -64) val += 64; else if (val >= 64) val -= 64;
+    *mv = val;
+    return true;
+}
+
+// msmpeg4v12_decode_mb: a macroblock of an I or P picture.
+static inline int msm_decode_mb_v12(MsmDecoder* d, mp4::GetBits* gb) {
+    if (mp4::get_bits_left(gb) <= 0) return MSM_ERR;
+    int cbp;
+    d->mb_skipped = 0;
+    if (d->pict_type == PICT_P) {
+        if (d->use_skip_mb_code && mp4::get_bits1(gb)) {
+            msm_skip_mb(d);
+            return MSM_OK;
+        }
+        int code = mp4::get_vlc2(gb, d->cbpc_p.table, d->cbpc_p.bits);
+        if (code < 0 || code > 7) return MSM_ERR;
+        d->mb_intra = code >> 2;
+        cbp = code & 3;
+    } else {
+        d->mb_intra = 1;
+        cbp = mp4::get_vlc2(gb, d->cbpc_i.table, d->cbpc_i.bits);
+        if (cbp < 0 || cbp > 3) return MSM_ERR;
+    }
+    d->ac_pred = d->mb_intra && d->version == MSMP4_V2 ? (int)mp4::get_bits1(gb) : 0;
+    int cbpy = mp4::get_vlc2(gb, d->cbpy.table, d->cbpy.bits);
+    if (cbpy < 0) return MSM_ERR;
+    if (!d->mb_intra) {
+        if (d->version == MSMP4_V1 || cbp != 3) cbpy ^= 15;
+        int mx, my;
+        msm_pred_motion(d, &mx, &my);
+        if (!msm_decode_motion_v12(d, gb, &mx) || !msm_decode_motion_v12(d, gb, &my)) return MSM_ERR;
+        d->cur_mvx = mx; d->cur_mvy = my;
+    } else if (d->version == MSMP4_V1 && d->pict_type == PICT_P) {
+        cbpy ^= 15;
+    }
+    cbp |= cbpy << 2;
+    msm_update_motion_val(d);
+    memset(d->block, 0, sizeof(d->block));
+    for (int i = 0; i < 6; i++)
+        if (msm_decode_block(d, gb, d->block[i], i, (cbp >> (5 - i)) & 1, d->mb_intra, NULL) < 0) return MSM_ERR;
+    return MSM_OK;
+}
+
+// The start of a macroblock row: whether a slice begins with it, and what that cuts (decode_slice, ff_mpeg4_clean_buffers).
+static inline void msm_start_row(MsmDecoder* d) {
+    d->first_slice_line = d->mb_y % d->slice_height == 0;
+    if (d->version == MSMP4_V1) d->last_dc[0] = d->last_dc[1] = d->last_dc[2] = 128;
+    if (d->version >= MSMP4_WMV1 || !d->first_slice_line || d->mb_y == 0) return;
+    d->mb_x = 0;
+    msm_init_block_index(d);
+    const int lumaRow = d->b8_stride + 1, chromaRow = d->mb_stride + 1;
+    memset(d->ac_val + (ptrdiff_t)(d->block_index[0] - lumaRow) * 16,   0, (size_t)lumaRow * 16 * sizeof(int16_t));
+    memset(d->ac_val + (ptrdiff_t)(d->block_index[4] - chromaRow) * 16, 0, (size_t)chromaRow * 16 * sizeof(int16_t));
+    memset(d->ac_val + (ptrdiff_t)(d->block_index[5] - chromaRow) * 16, 0, (size_t)chromaRow * 16 * sizeof(int16_t));
+}
+
+// Fills a damaged picture, from the macroblock the decoder stands at to the end, with the picture before it.
+static inline void msm_conceal_rest(MsmDecoder* d) {
+    for (int y = d->mb_y; y < d->mb_height; y++) {
+        const int x = y == d->mb_y ? d->mb_x : 0;
+        const size_t ys = d->yStride, cs = d->cStride;
+        for (int i = 0; i < 16; i++) {
+            const size_t at = (y * 16 + i) * ys + x * 16;
+            memcpy(d->y + at, d->refY + at, ys - x * 16);
+        }
+        for (int i = 0; i < 8; i++) {
+            const size_t at = (y * 8 + i) * cs + x * 8;
+            memcpy(d->u + at, d->refU + at, cs - x * 8);
+            memcpy(d->v + at, d->refV + at, cs - x * 8);
+        }
+    }
+}
+
+static inline int msm_decode_i_frame(MsmDecoder* d, mp4::GetBits* gb) {
+    msm_set_qscale(d, d->qscale);
+    msm_clean_buffers(d);
+    for (d->mb_y = 0; d->mb_y < d->mb_height; d->mb_y++) {
+        msm_start_row(d);
+        for (d->mb_x = 0; d->mb_x < d->mb_width; d->mb_x++) {
+            msm_init_block_index(d);
+            if ((d->version <= MSMP4_V2 ? msm_decode_mb_v12(d, gb) : msm_decode_mb_intra(d, gb)) < 0) return MSM_ERR;
+            msm_reconstruct_mb(d);
+        }
+    }
+    return MSM_OK;
+}
+
 static inline int msm_decode_p_frame(MsmDecoder* d, mp4::GetBits* gb) {
     msm_set_qscale(d, d->qscale);
     msm_build_inter_rl(d, d->qscale);
     msm_clean_buffers(d);
     for (d->mb_y = 0; d->mb_y < d->mb_height; d->mb_y++) {
-        d->first_slice_line = (d->slice_height <= 0) ? (d->mb_y == 0) : (d->mb_y % d->slice_height == 0);
+        msm_start_row(d);
         for (d->mb_x = 0; d->mb_x < d->mb_width; d->mb_x++) {
             msm_init_block_index(d);
-            if (msm_decode_mb_p(d, gb) < 0) return MSM_ERR;
+            if ((d->version <= MSMP4_V2 ? msm_decode_mb_v12(d, gb) : msm_decode_mb_p(d, gb)) < 0) return MSM_ERR;
             msm_reconstruct_mb_p(d);
         }
     }
@@ -673,28 +848,43 @@ static inline int msm_decode_picture_header(MsmDecoder* d, mp4::GetBits* gb) {
     if (d->qscale == 0) return MSM_ERR;
 
     if (d->pict_type == PICT_I) {
+        // Version 1 states the rows of a slice, the others the number of slices.
         int code = (int)mp4::get_bits(gb, 5);
-        if (code < 0x17) return MSM_ERR;
-        d->slice_height = d->mb_height / (code - 0x16);
-        msm_decode_ext_header(d, gb, (2 + 5 + 5 + 17 + 7) / 8);
-        d->per_mb_rl_table = d->bit_rate > MBAC_BITRATE ? (int)mp4::get_bits1(gb) : 0;
-        if (!d->per_mb_rl_table) {
-            d->rl_chroma_table_index = decode012(gb);
-            d->rl_table_index        = decode012(gb);
+        if (d->version == MSMP4_V1 ? code > d->mb_height : code < 0x17) return MSM_ERR;
+        int slice_height = d->version == MSMP4_V1 ? code : d->mb_height / (code - 0x16);
+        if (slice_height == 0) return MSM_ERR;
+        d->slice_height = slice_height;
+        if (d->version <= MSMP4_V2) {
+            d->rl_chroma_table_index = d->rl_table_index = 2;
+        } else {
+            if (d->version == MSMP4_WMV1) {
+                msm_decode_ext_header(d, gb, (2 + 5 + 5 + 17 + 7) / 8);
+                d->per_mb_rl_table = d->bit_rate > MBAC_BITRATE ? (int)mp4::get_bits1(gb) : 0;
+            }
+            if (!d->per_mb_rl_table) {
+                d->rl_chroma_table_index = decode012(gb);
+                d->rl_table_index        = decode012(gb);
+            }
+            d->dc_table_index = (int)mp4::get_bits1(gb);
         }
-        d->dc_table_index   = (int)mp4::get_bits1(gb);
         d->inter_intra_pred = 0;
         d->no_rounding      = 1;
     } else {
-        d->use_skip_mb_code = (int)mp4::get_bits1(gb);
-        d->per_mb_rl_table  = d->bit_rate > MBAC_BITRATE ? (int)mp4::get_bits1(gb) : 0;
-        if (!d->per_mb_rl_table) {
-            d->rl_table_index        = decode012(gb);
-            d->rl_chroma_table_index = d->rl_table_index;
+        d->use_skip_mb_code = d->version == MSMP4_V1 ? 1 : (int)mp4::get_bits1(gb);
+        if (d->version <= MSMP4_V2) {
+            d->rl_chroma_table_index = d->rl_table_index = 2;
+        } else {
+            if (d->version == MSMP4_WMV1) {
+                d->per_mb_rl_table  = d->bit_rate > MBAC_BITRATE ? (int)mp4::get_bits1(gb) : 0;
+                d->inter_intra_pred = (d->width * d->height < 320 * 240) && (d->bit_rate <= II_BITRATE);
+            }
+            if (!d->per_mb_rl_table) {
+                d->rl_table_index        = decode012(gb);
+                d->rl_chroma_table_index = d->rl_table_index;
+            }
+            d->dc_table_index = (int)mp4::get_bits1(gb);
+            d->mv_table_index = (int)mp4::get_bits1(gb);
         }
-        d->dc_table_index   = (int)mp4::get_bits1(gb);
-        d->mv_table_index   = (int)mp4::get_bits1(gb);
-        d->inter_intra_pred = (d->width * d->height < 320 * 240) && (d->bit_rate <= II_BITRATE);
         if (d->flipflop_rounding) d->no_rounding ^= 1; else d->no_rounding = 0;
     }
     d->esc3_level_length = 0;
@@ -702,19 +892,29 @@ static inline int msm_decode_picture_header(MsmDecoder* d, mp4::GetBits* gb) {
     return MSM_OK;
 }
 
-// Decode one WMV1 frame (I keyframe or P inter). Must be called in stream order —
-// each P-frame motion-compensates from the previous frame. Returns MSM_OK / MSM_ERR.
-static inline int msm_decode_frame(MsmDecoder* d, const uint8_t* bytes, int len) {
-    if (!d->y) { if (msm_alloc(d) != MSM_OK) return MSM_ERR; }
-    // The just-decoded frame becomes the reference for the next P-frame.
+static inline void msm_swap_pictures(MsmDecoder* d) {
     uint8_t* t;
     t = d->y; d->y = d->refY; d->refY = t;
     t = d->u; d->u = d->refU; d->refU = t;
     t = d->v; d->v = d->refV; d->refV = t;
+}
+
+// Decode one frame of versions 1-3 or WMV1 (I keyframe or P inter). Must be called in stream order -- each P-frame
+// motion-compensates from the previous frame. A frame with a damaged header leaves the last picture in place; one that
+// breaks off has the last picture from there on. Both return MSM_ERR.
+static inline int msm_decode_frame(MsmDecoder* d, const uint8_t* bytes, int len) {
+    if (!d->y) { if (msm_alloc(d) != MSM_OK) return MSM_ERR; }
     mp4::GetBits gb;
     mp4::init_get_bits(&gb, bytes, len);
     if (msm_decode_picture_header(d, &gb) != MSM_OK) return MSM_ERR;
-    return (d->pict_type == PICT_I) ? msm_decode_i_frame(d, &gb) : msm_decode_p_frame(d, &gb);
+    msm_swap_pictures(d);                       // the picture before becomes the reference
+    if ((d->pict_type == PICT_I ? msm_decode_i_frame(d, &gb) : msm_decode_p_frame(d, &gb)) != MSM_OK) {
+        msm_conceal_rest(d);
+        return MSM_ERR;
+    }
+    // Versions 1-3 have it behind the last macroblock, where it is there at all.
+    if (d->version <= MSMP4_V3 && d->pict_type == PICT_I) msm_decode_ext_header(d, &gb, len);
+    return MSM_OK;
 }
 
 } // namespace msm

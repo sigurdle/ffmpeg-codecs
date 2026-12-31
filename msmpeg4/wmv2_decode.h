@@ -554,13 +554,13 @@ static inline int wmv2_decode_frame(MsmDecoder* d, const uint8_t* bytes, int len
     if (r != MSM_OK) return MSM_ERR;
 
     // The previous picture becomes the motion-compensation reference.
-    uint8_t* t;
-    t = d->y; d->y = d->refY; d->refY = t;
-    t = d->u; d->u = d->refU; d->refU = t;
-    t = d->v; d->v = d->refV; d->refV = t;
+    msm_swap_pictures(d);
 
     r = wmv2_decode_secondary_picture_header(d, &gb);
-    if (r < 0) return MSM_ERR;
+    if (r < 0) {
+        msm_swap_pictures(d);                   // the last picture stays
+        return MSM_ERR;
+    }
     if (r == 1) return MSM_OK;                  // J-frame, decoded by IntraX8
 
     msm_set_qscale(d, d->qscale);
@@ -571,7 +571,7 @@ static inline int wmv2_decode_frame(MsmDecoder* d, const uint8_t* bytes, int len
         for (d->mb_x = 0; d->mb_x < d->mb_width; d->mb_x++) {
             msm_init_block_index(d);
             d->mb_skipped = 0;
-            if (wmv2_decode_mb(d, &gb) < 0) return MSM_ERR;
+            if (wmv2_decode_mb(d, &gb) < 0) { msm_conceal_rest(d); return MSM_ERR; }
             msm_update_motion_val(d);
             wmv2_reconstruct_mb(d);
             if (d->loop_filter) wmv2_loop_filter_mb(d);

@@ -1418,12 +1418,9 @@ function lspToLpc(freq, ak, lpcrdr)
 /** The narrowband magic at the start of `header` or later in it, av_strnstr's; -1 without. */
 function findMagic(header)
 {
-	for (let at = 0; at + SPEEX_MAGIC.length <= header.length; ++at) {
-		let i = 0;
-		while (i < SPEEX_MAGIC.length && header[at + i] === SPEEX_MAGIC.charCodeAt(i)) {
-			++i;
-		}
-		if (i === SPEEX_MAGIC.length) {
+	const view = new DataView(header.buffer, header.byteOffset, header.length);
+	for (let at = 0; at + 8 <= header.length; ++at) {
+		if (view.getUint32(at) === FOURCC("Spee") && view.getUint32(at + 4) === FOURCC("x   ")) {
 			return at;
 		}
 	}
@@ -1443,7 +1440,6 @@ function configOfRate(sampleRate, channelCount, framesPerPacket)
 export const FLASH_SOUND_FORMAT_SPEEX = 11;
 export const FLASH_SPEEX_RATE = 16000;
 
-const SPEEX_MAGIC = "Speex   ";
 /** The Speex header, and its little-endian 32-bit fields. */
 const SPEEX_HEADER_BYTES = 80;
 const HEADER_RATE = 36;

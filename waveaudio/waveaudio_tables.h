@@ -1,6 +1,6 @@
 /*
 	Tables of FFmpeg's ADPCM decoders, n8.1: libavcodec/adpcm_data.c, adpcm_data.h and the
-	index tables of adpcm.c. LGPL-2.1+, as waveaudio_decode.cpp's header says.
+	index tables of adpcm.c; G.722's from 6.1.1's g722.c and g722dsp.c. LGPL-2.1+, as waveaudio_decode.cpp's header says.
 */
 
 #pragma once
@@ -289,3 +289,24 @@ static const uint8_t g726_F40[] = {
 static const int16_t* const g726_iquant[4] = { g726_iquant16, g726_iquant24, g726_iquant32, g726_iquant40 };
 static const int16_t* const g726_W[4] = { g726_W16, g726_W24, g726_W32, g726_W40 };
 static const uint8_t* const g726_F[4] = { g726_F16, g726_F24, g726_F32, g726_F40 };
+
+static const int16_t g722_inv_log2_table[32] = {
+	2048, 2093, 2139, 2186, 2233, 2282, 2332, 2383, 2435, 2489, 2543, 2599, 2656, 2714, 2774, 2834,
+	2896, 2960, 3025, 3091, 3158, 3228, 3298, 3371, 3444, 3520, 3597, 3676, 3756, 3838, 3922, 4008,
+};
+static const int16_t g722_high_log_factor_step[2] = { 798, -214 };
+static const int16_t g722_high_inv_quant[4] = { -926, -202, 926, 202 };
+static const int16_t g722_low_log_factor_step[16] = {
+	-60, 3042, 1198, 538, 334, 172, 58, -30, 3042, 1198, 538, 334, 172, 58, -30, -60,
+};
+static const int16_t g722_low_inv_quant4[16] = {
+	0, -2557, -1612, -1121, -786, -530, -323, -150, 2557, 1612, 1121, 786, 530, 323, 150, 0,
+};
+static const int16_t g722_low_inv_quant6[64] = {
+	-17, -17, -17, -17, -3101, -2738, -2376, -2088, -1873, -1689, -1535, -1399, -1279, -1170, -1072, -982,
+	-899, -822, -750, -682, -618, -558, -501, -447, -396, -347, -300, -254, -211, -170, -130, -91,
+	3101, 2738, 2376, 2088, 1873, 1689, 1535, 1399, 1279, 1170, 1072, 982, 899, 822, 750, 682,
+	618, 558, 501, 447, 396, 347, 300, 254, 211, 170, 130, 91, 54, 17, -54, -17,
+};
+// The synthesis filter (ITU-T G.722 table 11), for the odd sample; the even one takes it backward.
+static const int16_t g722_qmf_coeffs[12] = { 3, -11, 12, 32, -210, 951, 3876, -805, 362, -156, 53, -11 };

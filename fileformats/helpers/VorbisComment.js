@@ -1,8 +1,9 @@
 import * as io from "@sigurd/core/io.js";
+import {fillSoundTag} from "./soundTags.js";
 
 /*
  * A Vorbis comment block, the text of a FLAC, Ogg Vorbis or Opus file, into a reader's flat `meta`: title, creator, copyright
- * and description, the keys of every other audio reader. It takes the block's bytes and knows nothing of the file around them.
+ * and description, the keys of every other audio reader, and album, track, genre and date (soundTags.js). It takes the block's bytes and knows nothing of the file around them.
  *
  * Follows FFmpeg's ff_vorbis_comment (libavformat/oggparsevorbis.c) with ff_vorbiscomment_metadata_conv (vorbiscomment.c):
  *   - Names match in any case. A comment without "=", or with an empty name or value, is left out.
@@ -29,6 +30,16 @@ const META_KEYS = new Map([
 	["COMMENT", "description"],
 ]);
 
+/** The names of soundTags.js's fields. TOTALTRACKS is foobar2000's for TRACKTOTAL. */
+const SOUND_FIELDS = new Map([
+	["ALBUM", "album"],
+	["TRACKNUMBER", "track"],
+	["TRACKTOTAL", "trackCount"],
+	["TOTALTRACKS", "trackCount"],
+	["GENRE", "genre"],
+	["DATE", "releaseDate"],
+]);
+
 /** The bytes up to a NUL: FFmpeg's values are C strings. */
 function beforeNul(bytes)
 {
@@ -41,25 +52,25 @@ function beforeNul(bytes)
  *
  * @param {Uint8Array} bytes the vendor string's length onward
  * @param {object} meta
- * @returns {number} the comments the block held under any name, the four here or not
+ * @returns {number} the comments the block held under any name, one read here or not
  */
 export function readVorbisComment(bytes, meta)
 {
 	if (bytes.length < 2 * LENGTH_BYTES) {
 		return 0;
 	}
-	const stream = new io.LittleEndianStream(bytes);
-	const vendorLength = stream.readUint32();
+	const stream = new io.Stream(bytes);
+	const vendorLength = stream.readUint32LE();
 	if (bytes.length - LENGTH_BYTES - LENGTH_BYTES < vendorLength) {
 		return 0;
 	}
 	stream.filePos += vendorLength;
-	let remaining = stream.readUint32();
+	let remaining = stream.readUint32LE();
 
 	const values = new Map();		// by upper-case name, in order of first sight
 	let count = 0;
 	while (bytes.length - stream.filePos >= LENGTH_BYTES && remaining > 0) {
-		const length = stream.readUint32();
+		const length = stream.readUint32LE();
 		const start = stream.filePos;
 		if (bytes.length - start < length) {
 			break;
@@ -83,6 +94,8 @@ export function readVorbisComment(bytes, meta)
 		const key = META_KEYS.get(name);
 		if (key) {
 			meta[key] ||= value;
+		} else if (SOUND_FIELDS.has(name)) {
+			fillSoundTag(meta, SOUND_FIELDS.get(name), value);
 		}
 	}
 	return count;
