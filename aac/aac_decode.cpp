@@ -25,8 +25,10 @@
 
 	SBR turns on where FFmpeg turns it on: AOT 5 or 29, an explicit extension in the
 	AudioSpecificConfig, or an EXT_SBR_DATA fill element in the first frame. The last is why a
-	stream's rate and frame size may only be known once a frame has decoded. Parametric Stereo
-	is not decoded: a stream carrying it plays its mono core, and aac_decode_frame says so.
+	stream's rate and frame size may only be known once a frame has decoded.
+
+	Parametric Stereo (aac_ps.h) may come in any frame of a mono stream with SBR, so such a stream gives two channels,
+	alike while no frame has carried it, unless the config rules it out.
 
 	Differences from FFmpeg, all behavior-preserving for that scope:
 	  - The surrounding framework (AVCodecContext / AVFrame / the DSP function pointers /
@@ -115,7 +117,7 @@ static const uint8_t ff_mpeg4audio_channels[15] = { 0, 1, 2, 3, 4, 5, 6, 8, 0, 0
 // What aac_decode_frame returns. The counts cover one frame; they let a conformance run prove it
 // exercised a tool, which is otherwise easy to leave silently untested.
 enum {
-	AAC_INFO_SAMPLE_RATE, AAC_INFO_CHANNELS, AAC_INFO_SAMPLES, AAC_INFO_PS_PRESENT,
+	AAC_INFO_SAMPLE_RATE, AAC_INFO_CHANNELS, AAC_INFO_SAMPLES, AAC_INFO_PS,
 	AAC_INFO_SHORT, AAC_INFO_KBD, AAC_INFO_PNS, AAC_INFO_INTENSITY, AAC_INFO_MS, AAC_INFO_TNS,
 	AAC_INFO_PULSE, AAC_INFO_CCE, AAC_INFO_SBR, AAC_INFO_COUNT,
 };
@@ -181,6 +183,7 @@ static int g_vlc_used;
 static VLC g_vlc_spectral[11];
 static VLC g_vlc_scalefactors;
 static VLC g_vlc_sbr[10];
+static VLC g_vlc_ps[10];
 
 /** `code(i)`, `len(i)`, `sym(i)` for n codes. Returns 0 if the pool is too small. */
 template <class CodeAt, class LenAt, class SymAt>
@@ -252,6 +255,8 @@ static inline int get_vlc(GetBitContext* gb, const VLC* vlc)
 	skip_bits(gb, consumed + e.len);
 	return e.sym;
 }
+
+#include "aac_ps.h"
 
 ///////////////////////////////////////////////////////////////////////////////
 // Tables computed at start-up
@@ -347,15 +352,17 @@ static int tables_init(void)
 
 	// ff_vlc_init_tables_from_lengths: the codes are canonical, in table order.
 	const uint8_t (*tab)[2] = sbr_huffman_tab;
-	for (int table = 0; table < 10; table++) {
-		const int n = sbr_huffman_nb_codes[table];
+	for (int table = 0; table < 20; table++) {
+		if (table == 10) tab = aacps_huff_tabs;
+		const int n = table < 10 ? sbr_huffman_nb_codes[table] : ps_huff_sizes[table - 10];
+		VLC* vlc = table < 10 ? &g_vlc_sbr[table] : &g_vlc_ps[table - 10];
 		static uint32_t codes[121];
 		uint32_t code = 0;
 		for (int i = 0; i < n; i++) {
 			codes[i] = code >> (32 - tab[i][1]);
 			code += 1u << (32 - tab[i][1]);
 		}
-		if (!vlc_build(&g_vlc_sbr[table], 9, n, [](int i) { return codes[i]; }, [=](int i) { return (int)tab[i][1]; },
+		if (!vlc_build(vlc, table < 16 ? 9 : 5, n, [](int i) { return codes[i]; }, [=](int i) { return (int)tab[i][1]; },
 				[=](int i) { return (uint16_t)tab[i][0]; }))
 			return 0;
 		tab += n;
@@ -363,6 +370,8 @@ static int tables_init(void)
 
 	for (int i = 0; i < 428; i++) g_pow2sf_tab[i] = (float)pow(2.0, (i - POW_SF2_ZERO) / 4.0);
 	for (int i = 0; i < (1 << 13); i++) g_cbrt_tab[i] = (float)(i * cbrt((double)i));
+
+	ps_tables_init();
 
 	sine_window_init(g_sine_1024, 1024);
 	sine_window_init(g_sine_128, 128);
@@ -540,7 +549,6 @@ struct AACContext {
 	int tags_mapped;
 	int channels;
 	int random_state;
-	int ps_present;			// Parametric Stereo data was seen and stepped over
 	int frame_number;		// of the frame being decoded, from what aac_reset was told, for an element that first shows up later
 	int stats[AAC_INFO_COUNT];
 	float buf_mdct[1024];
@@ -564,9 +572,10 @@ static int che_configure(AACContext* ac, int che_pos, int type, int id, int* cha
 			sbr_ctx_init(get_sbr(ac->che[type][id]), type, ac->frame_number);
 		}
 		if (type != TYPE_CCE) {
-			if (*channels >= MAX_CHANNELS - (type == TYPE_CPE)) return AVERROR_INVALIDDATA;
+			const int pair = type == TYPE_CPE || (type == TYPE_SCE && ac->oc[1].m4ac.ps == 1);
+			if (*channels >= MAX_CHANNELS - pair) return AVERROR_INVALIDDATA;
 			ac->output_element[(*channels)++] = &ac->che[type][id]->ch[0];
-			if (type == TYPE_CPE) ac->output_element[(*channels)++] = &ac->che[type][id]->ch[1];
+			if (pair) ac->output_element[(*channels)++] = &ac->che[type][id]->ch[1];
 		}
 	} else {
 		if (ac->che[type][id]) {
@@ -815,6 +824,7 @@ static ChannelElement* get_che(AACContext* ac, int type, int elem_id)
 		if (set_default_channel_config(layout_map, &layout_map_tags, 2) < 0) return NULL;
 		if (output_configure(ac, layout_map, layout_map_tags, OC_TRIAL_FRAME) < 0) return NULL;
 		ac->oc[1].m4ac.chan_config = 2;
+		ac->oc[1].m4ac.ps = 0;
 	}
 	// And vice-versa
 	if (!ac->tags_mapped && type == TYPE_SCE && ac->oc[1].m4ac.chan_config == 2) {
@@ -825,6 +835,7 @@ static ChannelElement* get_che(AACContext* ac, int type, int elem_id)
 		layout_map[0][1] = 0;
 		layout_map[1][1] = 1;
 		if (output_configure(ac, layout_map, 2, OC_TRIAL_FRAME) < 0) return NULL;
+		if (ac->oc[1].m4ac.sbr) ac->oc[1].m4ac.ps = -1;
 	}
 
 	// For indexed channel configurations map the channels solely based on position.
@@ -1065,6 +1076,9 @@ static int mpeg4audio_get_config(MPEG4AudioConfig* c, GetBitContext* gb)
 			}
 		}
 	}
+	// PS requires SBR, and one channel; implicit, AAC-LC too.
+	if (!c->sbr) c->ps = 0;
+	if ((c->ps == -1 && c->object_type != AOT_AAC_LC) || (c->channels & ~0x01)) c->ps = 0;
 	return specific_config_bitindex;
 }
 
@@ -1820,6 +1834,8 @@ static int decode_extension_payload(AACContext* ac, GetBitContext* gb, int cnt, 
 		} else if (ac->oc[1].m4ac.ps == -1 && ac->oc[1].status < OC_LOCKED && ac->channels == 1) {
 			ac->oc[1].m4ac.sbr = 1;
 			ac->oc[1].m4ac.ps = 1;
+			const int ret = output_configure(ac, ac->oc[1].layout_map, ac->oc[1].layout_map_tags, ac->oc[1].status);
+			if (ret < 0) return ret;
 		} else {
 			ac->oc[1].m4ac.sbr = 1;
 		}
@@ -2058,6 +2074,12 @@ static int parse_adts_frame_header(AACContext* ac, GetBitContext* gb)
 	if (aot + 1 != AOT_AAC_LC) return AVERROR_UNSUPPORTED;
 
 	push_output_configuration(ac);
+	// Before the configuration, where FFmpeg has it after: the channels of a first frame that failed must not stay two.
+	if (ac->oc[0].status != OC_LOCKED || ac->oc[0].m4ac.chan_config != chan_config ||
+			ac->oc[0].m4ac.sample_rate != ff_mpeg4audio_sample_rates[sr]) {
+		ac->oc[1].m4ac.sbr = -1;
+		ac->oc[1].m4ac.ps = -1;
+	}
 	if (chan_config) {
 		ac->oc[1].m4ac.chan_config = chan_config;
 		if ((ret = set_default_channel_config(layout_map, &layout_map_tags, chan_config)) < 0) return ret;
@@ -2068,11 +2090,6 @@ static int parse_adts_frame_header(AACContext* ac, GetBitContext* gb)
 	ac->oc[1].m4ac.sample_rate = ff_mpeg4audio_sample_rates[sr];
 	ac->oc[1].m4ac.sampling_index = sr;
 	ac->oc[1].m4ac.object_type = aot + 1;
-	if (ac->oc[0].status != OC_LOCKED || ac->oc[0].m4ac.chan_config != chan_config ||
-			ac->oc[0].m4ac.sample_rate != ff_mpeg4audio_sample_rates[sr]) {
-		ac->oc[1].m4ac.sbr = -1;
-		ac->oc[1].m4ac.ps = -1;
-	}
 	if (!crc_absent) skip_bits(gb, 16);
 	return size;
 }
@@ -2275,7 +2292,6 @@ int aac_decode_frame(AACContext* ac, uint8_t* data, int size, int* info)
 	info[AAC_INFO_SAMPLE_RATE] = ac->oc[1].m4ac.sample_rate << output_rate_shift(ac);
 	info[AAC_INFO_CHANNELS] = ac->channels;
 	info[AAC_INFO_SAMPLES] = samples;
-	info[AAC_INFO_PS_PRESENT] = ac->ps_present;
 	info[AAC_INFO_SBR] = ac->oc[1].m4ac.sbr == 1;
 	ac->frame_number++;
 	return 1;

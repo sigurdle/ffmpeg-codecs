@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build the AAC-LC and HE-AAC v1 WASM audio decoder from aac_decode.cpp and aac_sbr.h.
+# Build the AAC-LC and HE-AAC WASM audio decoder from aac_decode.cpp, aac_sbr.h and aac_ps.h.
 #
 # Same Emscripten setup as the other codecs here (plugins/vp6/build.sh documents it):
 # the machine's `python` is a Microsoft Store stub, so emcc is driven through the

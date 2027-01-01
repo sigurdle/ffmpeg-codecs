@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Build the AMR narrowband WASM audio decoder from amr_decode.c, with Emscripten 7.0.5 or newer.
-# The table header is FFmpeg's, committed; no FFmpeg tree is needed to build.
+# Build the AMR narrowband and wideband WASM audio decoders from amr_decode.c and amrwb_decode.c, with Emscripten 7.0.5 or newer.
+# The table headers are FFmpeg's, committed; no FFmpeg tree is needed to build.
 #
 # Outputs:
 #   ./amr_decode.{mjs,wasm}                 shipped decoder (web,worker)
@@ -21,13 +21,14 @@ export EMSDK_PYTHON="$(cd "$(dirname "$PYBIN")" && pwd -W)/python.exe"
 EMCC="$EMSDK_W/upstream/emscripten/emcc.py"
 emcc() { "$PYBIN" "$EMCC" "$@"; }
 
-SRC="$HERE_W/amr_decode.c"
-OBJ="$HERE_W/amr_decode.o"
+OBJS=( "$HERE_W/amr_decode.o" "$HERE_W/amrwb_decode.o" )
 
 echo "compiling amr ($OPT)..."
-emcc $OPT -ffunction-sections -fdata-sections -c "$SRC" -o "$OBJ"
+for obj in "${OBJS[@]}"; do
+	emcc $OPT -ffunction-sections -fdata-sections -c "${obj%.o}.c" -o "$obj"
+done
 
-EXPORTS=_amr_open,_amr_close,_amr_reset,_amr_input_ptr,_amr_decode
+EXPORTS=_amr_open,_amr_close,_amr_reset,_amr_input_ptr,_amr_decode,_amrwb_open,_amrwb_close,_amrwb_reset,_amrwb_input_ptr,_amrwb_decode
 
 LINK_COMMON=( $LINK_OPT -Wl,--gc-sections -sMALLOC=emmalloc -sFILESYSTEM=0
               -sALLOW_MEMORY_GROWTH=1
@@ -36,13 +37,14 @@ LINK_COMMON=( $LINK_OPT -Wl,--gc-sections -sMALLOC=emmalloc -sFILESYSTEM=0
 
 echo "=== link: shipped decoder (web,worker) ==="
 emcc "${LINK_COMMON[@]}" -sENVIRONMENT=web,worker -sEXPORT_NAME=AmrDecodeModule \
-	-sEXPORTED_FUNCTIONS=$EXPORTS "$OBJ" -o "$HERE_W/amr_decode.mjs"
+	-sEXPORTED_FUNCTIONS=$EXPORTS "${OBJS[@]}" -o "$HERE_W/amr_decode.mjs"
 
 TESTDIR_W="$(cd "$HERE_W/../../tests" && pwd -W)/wasm"
 mkdir -p "$TESTDIR_W"
 echo "=== link: node test build ==="
 emcc "${LINK_COMMON[@]}" -sENVIRONMENT=web,worker,node -sEXPORT_NAME=AmrCodecModule \
-	-sEXPORTED_FUNCTIONS=$EXPORTS "$OBJ" -o "$TESTDIR_W/amr_codec.mjs"
+	-sEXPORTED_FUNCTIONS=$EXPORTS "${OBJS[@]}" -o "$TESTDIR_W/amr_codec.mjs"
 
+rm -f "${OBJS[@]}"
 echo "BUILD_OK"
 ls -la "$HERE_W"/amr_decode.wasm "$TESTDIR_W"/amr_codec.wasm

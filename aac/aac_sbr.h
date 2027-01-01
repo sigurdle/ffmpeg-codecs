@@ -1,5 +1,5 @@
 /*
-	Spectral Band Replication for the AAC decoder (HE-AAC v1), included by aac_decode.cpp.
+	Spectral Band Replication for the AAC decoder (HE-AAC), included by aac_decode.cpp.
 
 	A direct port of FFmpeg's float SBR decoder, pinned to tag n9.0.2 (the LC core in
 	aac_decode.cpp stays on n8.1):
@@ -23,9 +23,6 @@
 	  - The two 64-point MDCTs are imdct_half_exp, in double in place of libavutil/tx.
 	  - The VLCs are the two-level tables of aac_decode.cpp, offset by sbr_get_vlc.
 	  - AV_QSORT is qsort: equal 16-bit keys cannot be told apart.
-	  - Parametric Stereo is not decoded: read_sbr_extension steps over its payload and
-	    says so through AACContext.ps_present, so a stream carrying it plays as mono. A mono
-	    stream without it stays one channel where FFmpeg doubles it.
 
 	A seek: AACCodec.prerollFrames names what ties a frame to the frames before it. One thing no
 	preroll restores is where the noise and sine indexes stand, as they run from the stream's
@@ -138,6 +135,7 @@ struct SpectralBandReplication {
 	float s_m[8][48];			// sinusoidal levels
 	float gain[8][48];
 	float qmf_filter_scratch[5][64];
+	PSContext ps;
 };
 
 struct ExtChannelElement {
@@ -1489,11 +1487,12 @@ static void read_sbr_extension(AACContext *ac, SpectralBandReplication *sbr,
 {
     switch (bs_extension_id) {
     case EXTENSION_ID_PS:
-        // Parametric Stereo is not decoded yet: its payload is stepped over and the core's channel plays.
-        if (ac->oc[1].m4ac.ps == 1 || (ac->oc[1].m4ac.ps == -1 && ac->channels == 1))
-            ac->ps_present = 1;
-        skip_bits_long(gb, *num_bits_left); // bs_fill_bits
-        *num_bits_left = 0;
+        if (!ac->oc[1].m4ac.ps) {
+            skip_bits_long(gb, *num_bits_left); // bs_fill_bits
+            *num_bits_left = 0;
+        } else {
+            *num_bits_left -= ps_read_data(gb, &sbr->ps.common, *num_bits_left);
+        }
         break;
     default:
         // some files contain 0-padding
@@ -2027,6 +2026,16 @@ void sbr_apply(AACContext *ac, ChannelElement *che,
     }
 
     sbr->frame_number++;
+
+    if (ac->oc[1].m4ac.ps == 1) {
+        if (sbr->ps.common.start) {
+            ps_apply(&sbr->ps, sbr->X[0], sbr->X[1], sbr->kx[1] + sbr->m[1]);
+            ac->stats[AAC_INFO_PS]++;
+        } else {
+            memcpy(sbr->X[1], sbr->X[0], sizeof(sbr->X[0]));
+        }
+        nch = 2;
+    }
 
     sbr_qmf_synthesis(L, sbr->X[0], sbr->qmf_filter_scratch,
                       sbr->data[0].synthesis_filterbank_samples,
